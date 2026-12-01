@@ -15,7 +15,7 @@ function BrandMark({ className = "h-[28px] w-[28px]", src = "/monolith-logo.svg"
       src={src}
       alt=""
       aria-hidden="true"
-      className={`${className} object-contain`}
+      className={`${className} rounded-full object-cover`}
       onError={(event) => {
         if (event.currentTarget.src.endsWith("/monolith-logo.svg")) return;
         event.currentTarget.src = "/monolith-logo.svg";
