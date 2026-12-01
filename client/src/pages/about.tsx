@@ -6,31 +6,59 @@ export function AboutPage() {
     <div className="mx-auto w-full max-w-[720px] py-[32px] lg:py-[56px] px-[16px] lg:px-0">
       <SeoHead
         title="关于"
-        description="关于 Monolith 博客 —— 书写代码、设计与边缘计算的技术空间。"
+        description="关于 NeolnaX's Blog —— 一个普通人的日常分享博客。"
         url="/about"
       />
       <h1 className="text-[28px] font-semibold tracking-[-0.02em]">关于</h1>
       <Separator className="my-[24px] bg-border/30" />
       <div className="prose-monolith">
-        <h2>Monolith 是什么？</h2>
-        <p>Monolith（巨石碑）是一个关于代码、设计与边缘计算的个人博客。它的名字来源于库布里克《2001：太空漫游》中那块神秘的黑色石碑——一个超越时间、引领进化的静默存在。</p>
-        <p>这个博客同样试图成为一块"巨石碑"：在信息洪流中保持沉默的力量，用深度的技术写作取代碎片化的速食内容。</p>
-        <h2>技术栈</h2>
+        <p>你好，我是 NeolnaX。</p>
+        <p>
+          这个博客始于 2025 年冬天的一个念头：想把散落的想法、做过的项目，存档在这里。不为流量，不为展示，只是想给自己留个记录。
+        </p>
+        <p>
+          我曾无数次开始写点什么，又无数次中途放弃。小学的日记本、中学的随笔、大学的技术笔记……它们大多不知所踪。这次，我想试试能不能走得久一点。
+        </p>
+        <h2>这里会记录</h2>
         <ul>
-          <li><strong>前端</strong> — Vite + React 19 SPA，Tailwind CSS v4，Shadcn UI</li>
-          <li><strong>后端</strong> — Hono.js，运行在 Cloudflare Workers 边缘</li>
-          <li><strong>数据库</strong> — Cloudflare D1（边缘 SQLite）+ Drizzle ORM</li>
-          <li><strong>存储</strong> — Cloudflare R2（S3 兼容对象存储）</li>
-          <li><strong>部署</strong> — Cloudflare Pages + Workers，全球 300+ 节点</li>
+          <li>一些小项目的尝试与复盘</li>
+          <li>阅读或观影后的零散思考</li>
+          <li>偶尔闪过的念头，哪怕幼稚</li>
+          <li>技术学习中的踩坑与收获</li>
         </ul>
-        <h2>设计哲学</h2>
+        <h2>找到我</h2>
         <ul>
-          <li>所有间距严格遵循 <strong>偶数模数体系</strong></li>
-          <li>中文排版 <strong>零字间距</strong>，杜绝"机翻感"</li>
-          <li>大标题使用 <strong>负向字距压缩</strong></li>
-          <li>暗色主题基于 <strong>Oklch 色域</strong></li>
+          <li>
+            GitHub：
+            <a href="https://github.com/NeolnaX/NeolnaX" target="_blank" rel="noreferrer">
+              NeolnaX/NeolnaX
+            </a>
+          </li>
+          <li>
+            Twitter (X)：
+            <a href="https://x.com/Maxuo234305" target="_blank" rel="noreferrer">
+              @Maxuo234305
+            </a>
+          </li>
+          <li>
+            Steam：
+            <a href="https://steamcommunity.com/profiles/76561198856566646/" target="_blank" rel="noreferrer">
+              Steam 主页
+            </a>
+          </li>
+          <li>
+            Email：<a href="mailto:neolnax@outlook.com">neolnax@outlook.com</a>
+          </li>
         </ul>
-        <blockquote><p>最好的代码，是让你忘记代码存在的那一种。</p></blockquote>
+        <blockquote>
+          <p>
+            本站内容采用{" "}
+            <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" rel="noreferrer">
+              CC BY-NC-SA 4.0
+            </a>{" "}
+            协议进行许可。
+          </p>
+        </blockquote>
       </div>
     </div>
   );

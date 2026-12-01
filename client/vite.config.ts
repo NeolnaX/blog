@@ -11,6 +11,7 @@ export default defineConfig({
     VitePWA({
       registerType: "prompt",
       includeAssets: [
+        "favicon.ico",
         "favicon.png",
         "favicon-16.png",
         "favicon-32.png",
@@ -23,12 +24,12 @@ export default defineConfig({
         "monolith-logo-mono.svg"
       ],
       manifest: {
-        name: "Monolith",
-        short_name: "Monolith",
+        name: "NeolnaX's Blog",
+        short_name: "NeolnaX",
         id: "/",
         start_url: "/",
         display: "standalone",
-        description: "一个基于边缘计算的极简博客系统",
+        description: "一个普通人的日常分享博客",
         theme_color: "#0d1117",
         background_color: "#0d1117",
         icons: [
