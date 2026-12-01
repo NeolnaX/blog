@@ -14,7 +14,7 @@ AUTO_SCHEMA_MIGRATION = "false"
 # 部署脚本会通过 --var 注入本次账户 ID，不再在仓库里写死。
 CLOUDFLARE_ACCOUNT_ID = ""
 # 可选：锁变更后 best-effort 清理区域缓存（需同时配置 CLOUDFLARE_API_TOKEN secret）
-CLOUDFLARE_ZONE_ID = ""
+CLOUDFLARE_ZONE_ID = "06794c8eafefd9206402770ef3e07bc8"
 
 # D1 数据库绑定
 [[d1_databases]]
