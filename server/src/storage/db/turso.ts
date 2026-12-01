@@ -1,0 +1,1613 @@
+/* ──────────────────────────────────────────────
+   Turso 适配器 — 远程 SQLite (libSQL) 实现
+   通过 Drizzle ORM 操作，完全复用 D1 的 schema
+   支持 Turso 云数据库和本地 libSQL 服务器
+   ────────────────────────────────────────────── */
+
+import { drizzle } from "drizzle-orm/libsql";
+import { createClient } from "@libsql/client";
+import { and, eq, desc, inArray, lt, sql } from "drizzle-orm";
+import { posts, tags, postTags, pages, comments, guestbookMessages, friendLinks, reactions, visits, postVersions, contentLocks, unlockAttempts } from "../../db/schema";
+import type {
+  IDatabase, Post, PostSummary, Tag, Page, PageSummary,
+  CreatePostInput, UpdatePostInput, UpsertPageInput,
+  BackupData, ImportResult, ViewStats, Comment, CreateCommentInput, GuestbookMessage, CreateGuestbookMessageInput, FriendLink, CreateFriendLinkInput, UpdateFriendLinkInput, PostVersion,
+  ContentLock, ContentLockKind, PostAccess, PostLock,
+} from "../interfaces";
+import { normalizeCardHeight, normalizeCardWidth } from "./card-layout";
+
+type DrizzleLibSQL = ReturnType<typeof drizzle>;
+
+export class TursoAdapter implements IDatabase {
+  private db: DrizzleLibSQL;
+
+  constructor(url: string, authToken?: string) {
+    const client = createClient({
+      url,
+      authToken: authToken || undefined,
+    });
+    this.db = drizzle(client);
+  }
+
+  /* ── 内部辅助 ─────────────────── */
+
+  private async getPostTags(postId: number): Promise<string[]> {
+    const rows = await this.db
+      .select({ name: tags.name })
+      .from(postTags)
+      .innerJoin(tags, eq(postTags.tagId, tags.id))
+      .where(eq(postTags.postId, postId));
+    return rows.map((r) => r.name);
+  }
+
+  private async getPostTagsMap(postIds: number[]): Promise<Map<number, string[]>> {
+    const tagMap = new Map<number, string[]>();
+    if (postIds.length === 0) return tagMap;
+
+    const rows = await this.db
+      .select({ postId: postTags.postId, name: tags.name })
+      .from(postTags)
+      .innerJoin(tags, eq(postTags.tagId, tags.id))
+      .where(inArray(postTags.postId, postIds));
+
+    for (const row of rows) {
+      const list = tagMap.get(row.postId) || [];
+      list.push(row.name);
+      tagMap.set(row.postId, list);
+    }
+
+    return tagMap;
+  }
+
+  private publicPostFilter(ignoreSeriesLock = false) {
+    const seriesCondition = ignoreSeriesLock
+      ? sql`false`
+      : sql`(cl.kind = 'series' AND cl.name = ${posts.seriesSlug} AND ${posts.seriesSlug} IS NOT NULL)`;
+    return sql`(
+      ${posts.published} = 1
+      AND ${posts.listed} = 1
+      AND (${posts.publishAt} IS NULL OR datetime(${posts.publishAt}) <= datetime('now'))
+      AND NOT EXISTS (
+        SELECT 1 FROM content_locks cl
+        WHERE (cl.kind = 'post' AND cl.name = ${posts.slug})
+          OR (cl.kind = 'category' AND cl.name = ${posts.category} AND ${posts.category} != '')
+          OR ${seriesCondition}
+          OR (cl.kind = 'tag' AND cl.name IN (
+            SELECT t.name FROM post_tags pt
+            INNER JOIN tags t ON t.id = pt.tag_id
+            WHERE pt.post_id = ${posts.id}
+          ))
+      )
+    )`;
+  }
+
+  private async syncPostTags(postId: number, tagNames: string[]): Promise<void> {
+    await this.db.delete(postTags).where(eq(postTags.postId, postId));
+    for (const tagName of tagNames) {
+      await this.db.insert(tags).values({ name: tagName }).onConflictDoNothing();
+      const [tag] = await this.db
+        .select()
+        .from(tags)
+        .where(eq(tags.name, tagName))
+        .limit(1);
+      if (tag) {
+        await this.db
+          .insert(postTags)
+          .values({ postId, tagId: tag.id })
+          .onConflictDoNothing();
+      }
+    }
+  }
+
+  private async ensureSettingsTable(): Promise<void> {
+    await this.db.run(
+      sql`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`
+    );
+  }
+
+  private async ensurePagesTable(): Promise<void> {
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS pages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      published INTEGER NOT NULL DEFAULT 1,
+      show_in_nav INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+  }
+
+  private async ensureViewCountColumn(): Promise<void> {
+    try {
+      await this.db.run(sql`ALTER TABLE posts ADD COLUMN view_count INTEGER NOT NULL DEFAULT 0`);
+    } catch {
+      /* 字段已存在，忽略 */
+    }
+  }
+
+  /** 初始化核心表（首次运行时自动创建） */
+  async ensureCoreTables(): Promise<void> {
+    await this.db.run(sql`PRAGMA foreign_keys = ON;`);
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL DEFAULT '',
+      excerpt TEXT DEFAULT '',
+      cover_color TEXT DEFAULT 'from-gray-500/20 to-gray-600/20',
+      cover_image TEXT DEFAULT '',
+      card_width INTEGER NOT NULL DEFAULT 100,
+      card_height INTEGER NOT NULL DEFAULT 220,
+      published INTEGER NOT NULL DEFAULT 1,
+      listed INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      view_count INTEGER NOT NULL DEFAULT 0
+    )`);
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS tags (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE
+    )`);
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS post_tags (
+      post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+      tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+      PRIMARY KEY (post_id, tag_id)
+    )`);
+    await this.ensurePagesTable();
+    await this.ensureSettingsTable();
+    await this.ensureViewCountColumn();
+    await this.ensurePinnedColumn();
+    await this.ensureCommentsTable();
+    await this.ensureGuestbookMessagesTable();
+    await this.ensureFriendLinksTable();
+    await this.ensureAccessTables();
+
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS post_versions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      excerpt TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    await this.ensurePostVersionsPostId();
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS reactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_slug TEXT NOT NULL REFERENCES posts(slug) ON DELETE CASCADE,
+      type TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(post_slug, type, ip_hash)
+    )`);
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS visits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      path TEXT NOT NULL,
+      country TEXT NOT NULL DEFAULT 'XX',
+      referer_domain TEXT NOT NULL DEFAULT '',
+      device_type TEXT NOT NULL DEFAULT 'desktop',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    await this.db.run(sql`CREATE INDEX IF NOT EXISTS visits_path_idx ON visits(path)`);
+  }
+
+  private async ensurePinnedColumn(): Promise<void> {
+    try { await this.db.run(sql`ALTER TABLE posts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`); } catch { /* 字段已存在 */ }
+    try { await this.db.run(sql`ALTER TABLE posts ADD COLUMN publish_at TEXT`); } catch { /* 字段已存在 */ }
+    try { await this.db.run(sql`ALTER TABLE posts ADD COLUMN series_slug TEXT`); } catch {}
+    try { await this.db.run(sql`ALTER TABLE posts ADD COLUMN category TEXT DEFAULT ''`); } catch {}
+    try { await this.db.run(sql`ALTER TABLE posts ADD COLUMN series_order INTEGER DEFAULT 0`); } catch {}
+    try { await this.db.run(sql`ALTER TABLE posts ADD COLUMN cover_image TEXT DEFAULT ''`); } catch {}
+    try { await this.db.run(sql`ALTER TABLE posts ADD COLUMN card_width INTEGER NOT NULL DEFAULT 100`); } catch {}
+    try { await this.db.run(sql`ALTER TABLE posts ADD COLUMN card_height INTEGER NOT NULL DEFAULT 220`); } catch {}
+  }
+
+  private async ensureAccessTables(): Promise<void> {
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS content_locks (
+      kind TEXT NOT NULL,
+      name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (kind, name)
+    )`);
+    await this.db.run(sql`CREATE INDEX IF NOT EXISTS content_locks_kind_idx ON content_locks(kind)`);
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS unlock_attempts (
+      key TEXT NOT NULL,
+      window_start INTEGER NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (key, window_start)
+    )`);
+    await this.db.run(sql`CREATE INDEX IF NOT EXISTS unlock_attempts_window_idx ON unlock_attempts(window_start)`);
+  }
+
+  private async ensurePostVersionsPostId(): Promise<void> {
+    const result = await this.db.run(sql`SELECT name FROM pragma_table_info('post_versions')`);
+    const columns = new Set(
+      ((result.rows ?? []) as { name?: string }[])
+        .map((row) => row.name)
+        .filter((name): name is string => Boolean(name))
+    );
+    if (!columns.has("post_slug")) return;
+
+    // 早期 Turso 启动代码误用 post_slug；代码与 D1/PG 都按 post_id 查询。
+    // 重建表并尽量保留历史版本（按 slug 关联回 posts.id）。
+    await this.db.run(sql`ALTER TABLE post_versions RENAME TO post_versions_legacy`);
+    await this.db.run(sql`CREATE TABLE post_versions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      excerpt TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    await this.db.run(sql`INSERT INTO post_versions (id, post_id, title, content, excerpt, created_at)
+      SELECT v.id, p.id, v.title, v.content, v.excerpt, v.created_at
+      FROM post_versions_legacy v
+      INNER JOIN posts p ON p.slug = v.post_slug`);
+    await this.db.run(sql`DROP TABLE post_versions_legacy`);
+  }
+
+  private commentsTableEnsured = false;
+
+  private async ensureCommentsTable(): Promise<void> {
+    if (this.commentsTableEnsured) return;
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS comments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+      author_name TEXT NOT NULL,
+      author_email TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      approved INTEGER NOT NULL DEFAULT 0,
+      parent_id INTEGER REFERENCES comments(id) ON DELETE CASCADE,
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    // 历史库补列：先查表结构再按需补齐，避免每次请求都跑必然失败的 ALTER；
+    // try/catch 兜底并发首跑的 duplicate column 竞态（适配器每请求新建实例）
+    const columnResult = await this.db.run(sql`SELECT name FROM pragma_table_info('comments')`);
+    const columns = new Set(((columnResult.rows ?? []) as { name?: string }[]).map((r) => r.name).filter((name): name is string => Boolean(name)));
+    if (!columns.has("parent_id")) {
+      try { await this.db.run(sql`ALTER TABLE comments ADD COLUMN parent_id INTEGER REFERENCES comments(id) ON DELETE CASCADE`); } catch { /* 并发补列竞态，忽略 */ }
+    }
+    if (!columns.has("is_admin")) {
+      try { await this.db.run(sql`ALTER TABLE comments ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`); } catch { /* 并发补列竞态，忽略 */ }
+    }
+    await this.db.run(sql`CREATE INDEX IF NOT EXISTS comments_post_id_idx ON comments(post_id)`);
+    await this.db.run(sql`CREATE INDEX IF NOT EXISTS comments_parent_id_idx ON comments(parent_id)`);
+    this.commentsTableEnsured = true;
+  }
+
+  private async ensureGuestbookMessagesTable(): Promise<void> {
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS guestbook_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      author_name TEXT NOT NULL,
+      author_email TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      approved INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    await this.db.run(sql`CREATE INDEX IF NOT EXISTS guestbook_messages_approved_idx ON guestbook_messages(approved, id DESC)`);
+  }
+
+  private async ensureFriendLinksTable(): Promise<void> {
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS friend_links (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL DEFAULT '',
+      avatar_url TEXT NOT NULL DEFAULT '',
+      owner_name TEXT NOT NULL DEFAULT '',
+      owner_email TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      source TEXT NOT NULL DEFAULT 'manual',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      reviewed_at TEXT
+    )`);
+    await this.db.run(sql`CREATE INDEX IF NOT EXISTS friend_links_status_idx ON friend_links(status)`);
+  }
+
+  /* ── 文章 ─────────────────────── */
+
+  async getPublishedPosts(): Promise<PostSummary[]> {
+    const allPosts = await this.db
+      .select({
+        id: posts.id,
+        slug: posts.slug,
+        title: posts.title,
+        excerpt: posts.excerpt,
+        coverColor: posts.coverColor,
+        coverImage: posts.coverImage,
+        cardWidth: posts.cardWidth,
+        cardHeight: posts.cardHeight,
+        createdAt: posts.createdAt,
+        pinned: posts.pinned,
+        publishAt: posts.publishAt,
+        seriesSlug: posts.seriesSlug,
+        category: posts.category,
+      })
+      .from(posts)
+      .where(this.publicPostFilter())
+      .orderBy(desc(posts.pinned), desc(posts.createdAt));
+
+    const tagMap = await this.getPostTagsMap(allPosts.map((post) => post.id));
+
+    return allPosts.map((post) => ({
+      id: post.id,
+      slug: post.slug,
+      title: post.title,
+      excerpt: post.excerpt || "",
+      coverColor: post.coverColor || "",
+      coverImage: post.coverImage || "",
+      cardWidth: normalizeCardWidth(post.cardWidth),
+      cardHeight: normalizeCardHeight(post.cardHeight),
+      createdAt: post.createdAt,
+      tags: tagMap.get(post.id) || [],
+      pinned: post.pinned,
+      publishAt: post.publishAt,
+      seriesSlug: post.seriesSlug || null,
+      category: post.category || "",
+    }));
+  }
+
+  async getAllPosts(): Promise<(Post & { tags: string[] })[]> {
+    const allPosts = await this.db
+      .select()
+      .from(posts)
+      .orderBy(desc(posts.createdAt));
+
+    const tagMap = await this.getPostTagsMap(allPosts.map((post) => post.id));
+    const lockedSlugs = new Set(
+      (await this.db
+        .select({ name: contentLocks.name })
+        .from(contentLocks)
+        .where(eq(contentLocks.kind, "post"))).map((row) => row.name)
+    );
+
+    return allPosts.map((post) => ({
+      id: post.id,
+      slug: post.slug,
+      title: post.title,
+      content: post.content,
+      excerpt: post.excerpt || "",
+      coverColor: post.coverColor || "",
+      coverImage: post.coverImage || "",
+      cardWidth: normalizeCardWidth(post.cardWidth),
+      cardHeight: normalizeCardHeight(post.cardHeight),
+      published: post.published,
+      listed: post.listed,
+      createdAt: post.createdAt,
+      updatedAt: post.updatedAt,
+      viewCount: post.viewCount ?? 0,
+      pinned: post.pinned,
+      publishAt: post.publishAt,
+      seriesSlug: post.seriesSlug || null,
+      category: post.category || "",
+      seriesOrder: post.seriesOrder ?? 0,
+      tags: tagMap.get(post.id) || [],
+      hasPassword: lockedSlugs.has(post.slug),
+    }));
+  }
+
+  async getPostBySlug(slug: string): Promise<(Post & { tags: string[] }) | null> {
+    const [post] = await this.db
+      .select()
+      .from(posts)
+      .where(eq(posts.slug, slug))
+      .limit(1);
+
+    if (!post) return null;
+
+    return {
+      id: post.id,
+      slug: post.slug,
+      title: post.title,
+      content: post.content,
+      excerpt: post.excerpt || "",
+      coverColor: post.coverColor || "",
+      coverImage: post.coverImage || "",
+      cardWidth: normalizeCardWidth(post.cardWidth),
+      cardHeight: normalizeCardHeight(post.cardHeight),
+      published: post.published,
+      listed: post.listed,
+      createdAt: post.createdAt,
+      updatedAt: post.updatedAt,
+      viewCount: post.viewCount ?? 0,
+      pinned: post.pinned,
+      publishAt: post.publishAt,
+      seriesSlug: post.seriesSlug || null,
+      category: post.category || "",
+      seriesOrder: post.seriesOrder ?? 0,
+      tags: await this.getPostTags(post.id),
+      hasPassword: (await this.getContentLock("post", slug)) !== null,
+    };
+  }
+
+  async createPost(data: CreatePostInput): Promise<Post> {
+    const [newPost] = await this.db
+      .insert(posts)
+      .values({
+        slug: data.slug,
+        title: data.title,
+        content: data.content,
+        excerpt: data.excerpt || "",
+        coverColor: data.coverColor || "from-gray-500/20 to-gray-600/20",
+        coverImage: data.coverImage || "",
+        cardWidth: normalizeCardWidth(data.cardWidth),
+        cardHeight: normalizeCardHeight(data.cardHeight),
+        published: data.published ?? true,
+        listed: data.listed ?? true,
+        pinned: data.pinned ?? false,
+        publishAt: data.publishAt || null,
+        seriesSlug: data.seriesSlug || null,
+        category: data.category || "",
+        seriesOrder: data.seriesOrder ?? 0,
+      })
+      .returning();
+
+    if (data.tags?.length) {
+      await this.syncPostTags(newPost.id, data.tags);
+    }
+    // 新文章显式写入/清除单篇锁，避免复用已删除文章的 slug 时继承孤儿锁。
+    await this.setContentLock("post", newPost.slug, data.passwordHash || null);
+
+    return {
+      id: newPost.id,
+      slug: newPost.slug,
+      title: newPost.title,
+      content: newPost.content,
+      excerpt: newPost.excerpt || "",
+      coverColor: newPost.coverColor || "",
+      coverImage: newPost.coverImage || "",
+      cardWidth: normalizeCardWidth(newPost.cardWidth),
+      cardHeight: normalizeCardHeight(newPost.cardHeight),
+      published: newPost.published,
+      listed: newPost.listed,
+      createdAt: newPost.createdAt,
+      updatedAt: newPost.updatedAt,
+      viewCount: 0,
+      pinned: newPost.pinned,
+      publishAt: newPost.publishAt,
+      seriesSlug: newPost.seriesSlug || null,
+      category: newPost.category || "",
+      seriesOrder: newPost.seriesOrder ?? 0,
+      hasPassword: Boolean(data.passwordHash),
+    };
+  }
+
+  async updatePost(slug: string, data: UpdatePostInput): Promise<Post | null> {
+    const [existing] = await this.db
+      .select()
+      .from(posts)
+      .where(eq(posts.slug, slug))
+      .limit(1);
+
+    if (!existing) return null;
+
+    const [updated] = await this.db
+      .update(posts)
+      .set({
+        ...(data.title !== undefined && { title: data.title }),
+        ...(data.slug !== undefined && { slug: data.slug }),
+        ...(data.content !== undefined && { content: data.content }),
+        ...(data.excerpt !== undefined && { excerpt: data.excerpt }),
+        ...(data.coverColor !== undefined && { coverColor: data.coverColor }),
+        ...(data.coverImage !== undefined && { coverImage: data.coverImage }),
+        ...(data.cardWidth !== undefined && { cardWidth: normalizeCardWidth(data.cardWidth) }),
+        ...(data.cardHeight !== undefined && { cardHeight: normalizeCardHeight(data.cardHeight) }),
+        ...(data.published !== undefined && { published: data.published }),
+        ...(data.listed !== undefined && { listed: data.listed }),
+        ...(data.pinned !== undefined && { pinned: data.pinned }),
+        ...(data.publishAt !== undefined && { publishAt: data.publishAt }),
+        ...(data.seriesSlug !== undefined && { seriesSlug: data.seriesSlug }),
+        ...(data.category !== undefined && { category: data.category }),
+        ...(data.seriesOrder !== undefined && { seriesOrder: data.seriesOrder }),
+        updatedAt: sql`datetime('now')`,
+      })
+      .where(eq(posts.id, existing.id))
+      .returning();
+
+    if (data.tags !== undefined) {
+      await this.syncPostTags(existing.id, data.tags);
+    }
+
+    if (data.slug !== undefined && data.slug !== slug) {
+      const existingLock = await this.getContentLock("post", slug);
+      if (existingLock) {
+        await this.setContentLock("post", slug, null);
+        await this.setContentLock("post", updated.slug, existingLock.passwordHash);
+      }
+    }
+    if (data.passwordHash !== undefined) {
+      await this.setContentLock("post", updated.slug, data.passwordHash);
+    }
+
+    const hasPassword = data.passwordHash !== undefined
+      ? Boolean(data.passwordHash)
+      : (await this.getContentLock("post", updated.slug)) !== null;
+
+    return {
+      id: updated.id,
+      slug: updated.slug,
+      title: updated.title,
+      content: updated.content,
+      excerpt: updated.excerpt || "",
+      coverColor: updated.coverColor || "",
+      coverImage: updated.coverImage || "",
+      cardWidth: normalizeCardWidth(updated.cardWidth),
+      cardHeight: normalizeCardHeight(updated.cardHeight),
+      published: updated.published,
+      listed: updated.listed,
+      createdAt: updated.createdAt,
+      updatedAt: updated.updatedAt,
+      viewCount: updated.viewCount ?? 0,
+      pinned: updated.pinned,
+      publishAt: updated.publishAt,
+      seriesSlug: updated.seriesSlug || null,
+      category: updated.category || "",
+      seriesOrder: updated.seriesOrder ?? 0,
+      hasPassword,
+    };
+  }
+
+  async deletePost(slug: string): Promise<boolean> {
+    // 先删文章，成功后再清锁；避免删除失败时把仍存在的文章意外解锁。
+    const result = await this.db.delete(posts).where(eq(posts.slug, slug)).returning();
+    if (result.length === 0) return false;
+    await this.setContentLock("post", slug, null);
+    return true;
+  }
+
+  async batchOperatePosts(slugs: string[], action: "publish" | "unpublish" | "delete"): Promise<number> {
+    if (!slugs || slugs.length === 0) return 0;
+    if (action === "delete") {
+      const result = await this.db.delete(posts).where(inArray(posts.slug, slugs)).returning();
+      const deletedSlugs = result.map((row) => row.slug);
+      if (deletedSlugs.length > 0) {
+        await this.db
+          .delete(contentLocks)
+          .where(and(eq(contentLocks.kind, "post"), inArray(contentLocks.name, deletedSlugs)));
+      }
+      return result.length;
+    } else {
+      const published = action === "publish";
+      const result = await this.db.update(posts)
+        .set({ published, updatedAt: new Date().toISOString() })
+        .where(inArray(posts.slug, slugs))
+        .returning();
+      return result.length;
+    }
+  }
+
+  async publishScheduledPosts(): Promise<number> {
+    const result = await this.db
+      .update(posts)
+      .set({ published: true })
+      .where(
+        sql`${posts.published} = 0 AND ${posts.publishAt} IS NOT NULL AND datetime(${posts.publishAt}) <= datetime('now')`
+      )
+      .returning();
+    return result.length;
+  }
+
+  /* ── 历史版本 ─────────────────────── */
+
+  async getPostVersions(slug: string): Promise<PostVersion[]> {
+    const post = await this.db.select({ id: posts.id }).from(posts).where(eq(posts.slug, slug)).get();
+    if (!post) return [];
+    return this.db.select().from(postVersions).where(eq(postVersions.postId, post.id)).orderBy(desc(postVersions.createdAt));
+  }
+
+  async createPostVersion(slug: string): Promise<boolean> {
+    const post = await this.db.select().from(posts).where(eq(posts.slug, slug)).get();
+    if (!post) return false;
+    await this.db.insert(postVersions).values({
+      postId: post.id,
+      title: post.title,
+      content: post.content,
+      excerpt: post.excerpt,
+    });
+    return true;
+  }
+
+  async restorePostVersion(slug: string, versionId: number): Promise<Post | null> {
+    const post = await this.db.select({ id: posts.id }).from(posts).where(eq(posts.slug, slug)).get();
+    if (!post) return null;
+    const version = await this.db.select().from(postVersions).where(eq(postVersions.id, versionId)).get();
+    if (!version || version.postId !== post.id) return null;
+
+    // 更新当前文章
+    await this.db.update(posts).set({
+      title: version.title,
+      content: version.content,
+      excerpt: version.excerpt,
+      updatedAt: sql`(datetime('now'))`,
+    }).where(eq(posts.id, post.id));
+
+    return this.getPostBySlug(slug) as Promise<Post | null>;
+  }
+
+  /* ── 标签 ─────────────────────── */
+
+  async getAllTags(): Promise<Tag[]> {
+    const result = await this.db.run(
+      sql`SELECT t.id, t.name FROM tags t
+          WHERE NOT EXISTS (
+            SELECT 1 FROM content_locks cl WHERE cl.kind = 'tag' AND cl.name = t.name
+          )
+          ORDER BY t.name`
+    );
+    type Row = { id: number; name: string };
+    return ((result.rows as unknown as Row[] | undefined) || []).map((row) => ({
+      id: row.id,
+      name: row.name,
+    }));
+  }
+
+  /* ── 独立页 ───────────────────── */
+
+  async getPublishedPages(): Promise<PageSummary[]> {
+    await this.ensurePagesTable();
+    return this.db
+      .select({
+        slug: pages.slug,
+        title: pages.title,
+        showInNav: pages.showInNav,
+        sortOrder: pages.sortOrder,
+      })
+      .from(pages)
+      .where(eq(pages.published, true))
+      .orderBy(pages.sortOrder);
+  }
+
+  async getAllPages(): Promise<Page[]> {
+    await this.ensurePagesTable();
+    const rows = await this.db.select().from(pages).orderBy(pages.sortOrder);
+    return rows.map((p) => ({
+      id: p.id,
+      slug: p.slug,
+      title: p.title,
+      content: p.content,
+      sortOrder: p.sortOrder,
+      published: p.published,
+      showInNav: p.showInNav,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+    }));
+  }
+
+  async getPageBySlug(slug: string): Promise<Page | null> {
+    await this.ensurePagesTable();
+    const [page] = await this.db.select().from(pages).where(eq(pages.slug, slug));
+    if (!page) return null;
+    return {
+      id: page.id,
+      slug: page.slug,
+      title: page.title,
+      content: page.content,
+      sortOrder: page.sortOrder,
+      published: page.published,
+      showInNav: page.showInNav,
+      createdAt: page.createdAt,
+      updatedAt: page.updatedAt,
+    };
+  }
+
+  async getPublishedPageBySlug(slug: string): Promise<Page | null> {
+    const page = await this.getPageBySlug(slug);
+    if (!page || !page.published) return null;
+    return page;
+  }
+
+  async upsertPage(data: UpsertPageInput): Promise<{ action: "created" | "updated" }> {
+    await this.ensurePagesTable();
+    const existing = await this.db
+      .select({ id: pages.id })
+      .from(pages)
+      .where(eq(pages.slug, data.slug));
+
+    if (existing.length > 0) {
+      await this.db.update(pages).set({
+        title: data.title,
+        content: data.content,
+        sortOrder: data.sortOrder ?? 0,
+        published: data.published ?? true,
+        showInNav: data.showInNav ?? false,
+        updatedAt: new Date().toISOString(),
+      }).where(eq(pages.slug, data.slug));
+      return { action: "updated" };
+    } else {
+      await this.db.insert(pages).values({
+        slug: data.slug,
+        title: data.title,
+        content: data.content,
+        sortOrder: data.sortOrder ?? 0,
+        published: data.published ?? true,
+        showInNav: data.showInNav ?? false,
+      });
+      return { action: "created" };
+    }
+  }
+
+  async deletePage(slug: string): Promise<boolean> {
+    const result = await this.db.delete(pages).where(eq(pages.slug, slug)).returning();
+    return result.length > 0;
+  }
+
+  /* ── 设置 ─────────────────────── */
+
+  async getSettings(): Promise<Record<string, string>> {
+    try {
+      const rows = await this.db.run(sql`SELECT key, value FROM settings`);
+      const settings: Record<string, string> = {};
+      for (const row of rows.rows || []) {
+        // libSQL 返回格式：rows 是数组的数组或对象数组
+        const r = row as unknown as { key: string; value: string };
+        settings[r.key] = r.value;
+      }
+      return settings;
+    } catch {
+      await this.ensureSettingsTable();
+      return {};
+    }
+  }
+
+  async getSetting(key: string): Promise<string | null> {
+    try {
+      const rows = await this.db.run(
+        sql`SELECT value FROM settings WHERE key = ${key}`
+      );
+      const row = rows.rows?.[0] as unknown as { value: string } | undefined;
+      return row?.value ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async saveSettings(settings: Record<string, string>): Promise<void> {
+    await this.ensureSettingsTable();
+    for (const [key, value] of Object.entries(settings)) {
+      await this.db.run(
+        sql`INSERT INTO settings (key, value) VALUES (${key}, ${value}) ON CONFLICT(key) DO UPDATE SET value = ${value}`
+      );
+    }
+  }
+
+  /* ── 流量统计 ─────────────────── */
+
+  private async ensureDailyViewsTable(): Promise<void> {
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS daily_views (date TEXT NOT NULL PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0)`);
+  }
+
+  async recordDailyView(): Promise<void> {
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      await this.db.run(
+        sql`INSERT INTO daily_views (date, count) VALUES (${today}, 1) ON CONFLICT(date) DO UPDATE SET count = count + 1`
+      );
+    } catch {
+      await this.ensureDailyViewsTable();
+      const today = new Date().toISOString().slice(0, 10);
+      await this.db.run(
+        sql`INSERT INTO daily_views (date, count) VALUES (${today}, 1) ON CONFLICT(date) DO UPDATE SET count = count + 1`
+      );
+    }
+  }
+
+  async getDailyViews(days: number): Promise<{ date: string; count: number }[]> {
+    try {
+      const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+      const rows = await this.db.run(
+        sql`SELECT date, count FROM daily_views WHERE date >= ${since} ORDER BY date ASC`
+      );
+      return (rows.rows as any[] || []).map((r: any) => ({ date: r.date, count: r.count }));
+    } catch {
+      await this.ensureDailyViewsTable();
+      return [];
+    }
+  }
+
+  async getTotalViews(): Promise<number> {
+    try {
+      const rows = await this.db.run(sql`SELECT COALESCE(SUM(count), 0) as total FROM daily_views`);
+      return (rows.rows?.[0] as any)?.total ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /* ── 备份与恢复 ───────────────── */
+
+  async exportAll(): Promise<BackupData> {
+    const allPosts = await this.db.select().from(posts).orderBy(desc(posts.createdAt));
+    const allTags = await this.db.select().from(tags);
+    const allPostTags = await this.db.select().from(postTags);
+    const settings = await this.getSettings();
+
+    return {
+      version: "1.0",
+      exportedAt: new Date().toISOString(),
+      posts: allPosts.map((p) => ({
+        ...p,
+        excerpt: p.excerpt || "",
+        coverColor: p.coverColor || "",
+        coverImage: p.coverImage || "",
+        cardWidth: normalizeCardWidth(p.cardWidth),
+        cardHeight: normalizeCardHeight(p.cardHeight),
+        category: p.category || "",
+        seriesSlug: p.seriesSlug || null,
+        seriesOrder: p.seriesOrder ?? 0,
+      })),
+      tags: allTags,
+      postTags: allPostTags,
+      settings,
+      meta: {
+        postCount: allPosts.length,
+        tagCount: allTags.length,
+      },
+    };
+  }
+
+  async importAll(data: {
+    posts?: CreatePostInput[];
+    tags?: { name: string }[];
+    settings?: Record<string, string>;
+    mode?: "merge" | "overwrite";
+  }): Promise<ImportResult> {
+    const mode = data.mode || "merge";
+    const imported: ImportResult = { posts: 0, tags: 0, settings: 0 };
+
+    if (data.tags?.length) {
+      for (const tag of data.tags) {
+        try {
+          await this.db.insert(tags).values({ name: tag.name }).onConflictDoNothing();
+          imported.tags++;
+        } catch { /* 已存在 */ }
+      }
+    }
+
+    if (data.posts?.length) {
+      for (const post of data.posts) {
+        const existing = await this.db
+          .select({ id: posts.id })
+          .from(posts)
+          .where(eq(posts.slug, post.slug));
+
+        if (existing.length > 0) {
+          if (mode === "overwrite") {
+            await this.db.update(posts).set({
+              title: post.title,
+              content: post.content,
+              excerpt: post.excerpt || "",
+              coverColor: post.coverColor || "",
+              coverImage: post.coverImage || "",
+              cardWidth: normalizeCardWidth(post.cardWidth),
+              cardHeight: normalizeCardHeight(post.cardHeight),
+              published: post.published ?? true,
+              listed: post.listed ?? true,
+              pinned: post.pinned ?? false,
+              publishAt: post.publishAt || null,
+              seriesSlug: post.seriesSlug || null,
+              category: post.category || "",
+              seriesOrder: post.seriesOrder ?? 0,
+              updatedAt: new Date().toISOString(),
+            }).where(eq(posts.slug, post.slug));
+            if (post.tags !== undefined) {
+              await this.syncPostTags(existing[0].id, post.tags);
+            }
+            imported.posts++;
+          }
+        } else {
+          const [created] = await this.db.insert(posts).values({
+            slug: post.slug,
+            title: post.title,
+            content: post.content,
+            excerpt: post.excerpt || "",
+            coverColor: post.coverColor || "",
+            coverImage: post.coverImage || "",
+            cardWidth: normalizeCardWidth(post.cardWidth),
+            cardHeight: normalizeCardHeight(post.cardHeight),
+            published: post.published ?? true,
+            listed: post.listed ?? true,
+            pinned: post.pinned ?? false,
+            publishAt: post.publishAt || null,
+            seriesSlug: post.seriesSlug || null,
+            category: post.category || "",
+            seriesOrder: post.seriesOrder ?? 0,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          }).returning({ id: posts.id });
+          if (created && post.tags !== undefined) {
+            await this.syncPostTags(created.id, post.tags);
+          }
+          imported.posts++;
+        }
+      }
+    }
+
+    if (data.settings && Object.keys(data.settings).length > 0) {
+      await this.saveSettings(data.settings);
+      imported.settings = Object.keys(data.settings).length;
+    }
+
+    return imported;
+  }
+
+  /* ── 搜索 ─────────────────────── */
+
+  async searchPosts(query: string, limit = 20): Promise<PostSummary[]> {
+    const pattern = `%${query}%`;
+    const rows = await this.db
+      .select({
+        id: posts.id,
+        slug: posts.slug,
+        title: posts.title,
+        excerpt: posts.excerpt,
+        coverColor: posts.coverColor,
+        coverImage: posts.coverImage,
+        cardWidth: posts.cardWidth,
+        cardHeight: posts.cardHeight,
+        createdAt: posts.createdAt,
+        pinned: posts.pinned,
+        publishAt: posts.publishAt,
+        seriesSlug: posts.seriesSlug,
+        category: posts.category,
+      })
+      .from(posts)
+      .where(
+        sql`(${posts.title} LIKE ${pattern} OR ${posts.content} LIKE ${pattern} OR ${posts.excerpt} LIKE ${pattern}) AND ${this.publicPostFilter()}`
+      )
+      .orderBy(desc(posts.createdAt))
+      .limit(limit);
+
+    return Promise.all(
+      rows.map(async (post) => ({
+        id: post.id,
+        slug: post.slug,
+        title: post.title,
+        excerpt: post.excerpt || "",
+        coverColor: post.coverColor || "",
+        coverImage: post.coverImage || "",
+        cardWidth: normalizeCardWidth(post.cardWidth),
+        cardHeight: normalizeCardHeight(post.cardHeight),
+        createdAt: post.createdAt,
+        tags: await this.getPostTags(post.id),
+        pinned: post.pinned,
+        publishAt: post.publishAt,
+        seriesSlug: post.seriesSlug || null,
+        category: post.category || "",
+      }))
+    );
+  }
+
+  /* ── 阅读统计 ───────────────────── */
+
+  async incrementViewCount(slug: string): Promise<void> {
+    await this.ensureViewCountColumn();
+    await this.db.run(
+      sql`UPDATE posts SET view_count = view_count + 1 WHERE slug = ${slug}`
+    );
+  }
+
+  async getViewStats(topN = 10): Promise<ViewStats> {
+    await this.ensureViewCountColumn();
+    const totalResult = await this.db.run(
+      sql`SELECT COALESCE(SUM(view_count), 0) as total FROM posts`
+    );
+    const totalViews = (totalResult.rows?.[0] as unknown as { total: number } | undefined)?.total ?? 0;
+
+    const topPosts = await this.db
+      .select({
+        slug: posts.slug,
+        title: posts.title,
+        viewCount: posts.viewCount,
+      })
+      .from(posts)
+      .where(eq(posts.published, true))
+      .orderBy(desc(posts.viewCount))
+      .limit(topN);
+
+    return {
+      totalViews,
+      topPosts: topPosts.map((p) => ({
+        slug: p.slug,
+        title: p.title,
+        viewCount: p.viewCount ?? 0,
+      })),
+    };
+  }
+
+  /* ── RSS 专用 ─────────────────── */
+
+  async getRecentPublishedPosts(limit: number) {
+    const rows = await this.db
+      .select({
+        slug: posts.slug,
+        title: posts.title,
+        excerpt: posts.excerpt,
+        content: posts.content,
+        createdAt: posts.createdAt,
+        updatedAt: posts.updatedAt,
+      })
+      .from(posts)
+      .where(this.publicPostFilter())
+      .orderBy(desc(posts.createdAt))
+      .limit(limit);
+
+    return rows.map((r) => ({ ...r, excerpt: r.excerpt || "" }));
+  }
+
+  /* ── 评论 ─────────────────── */
+
+  async getApprovedComments(postSlug: string): Promise<Comment[]> {
+    await this.ensureCommentsTable();
+    const result = await this.db.run(
+      sql`SELECT c.id, c.post_id, c.author_name, c.author_email, c.content, c.approved, c.parent_id, c.is_admin, c.created_at
+          FROM comments c
+          INNER JOIN posts p ON c.post_id = p.id
+          WHERE p.slug = ${postSlug} AND c.approved = 1
+          ORDER BY c.created_at ASC`
+    );
+    return (result.rows as Record<string, unknown>[] || []).map((r) => ({
+      id: r.id as number,
+      postId: r.post_id as number,
+      authorName: r.author_name as string,
+      authorEmail: (r.author_email as string) || "",
+      content: r.content as string,
+      approved: Boolean(r.approved),
+      parentId: r.parent_id == null ? null : Number(r.parent_id),
+      isAdmin: Boolean(r.is_admin),
+      createdAt: r.created_at as string,
+    }));
+  }
+
+  async addComment(input: CreateCommentInput): Promise<Comment> {
+    await this.ensureCommentsTable();
+    const [post] = await this.db
+      .select({ id: posts.id })
+      .from(posts)
+      .where(eq(posts.slug, input.postSlug))
+      .limit(1);
+    if (!post) throw new Error("文章不存在");
+    if (input.parentId != null) {
+      const parent = await this.db.run(sql`SELECT id FROM comments WHERE id = ${input.parentId} AND post_id = ${post.id} AND approved = 1 LIMIT 1`);
+      if (!parent.rows?.[0]) throw new Error("只能回复同一文章中已审核的评论");
+    }
+
+    const [newComment] = await this.db
+      .insert(comments)
+      .values({
+        postId: post.id,
+        authorName: input.authorName,
+        authorEmail: input.authorEmail || "",
+        content: input.content,
+        approved: Boolean(input.isAdmin),
+        parentId: input.parentId ?? null,
+        isAdmin: Boolean(input.isAdmin),
+      })
+      .returning();
+
+    return {
+      id: newComment.id,
+      postId: newComment.postId,
+      authorName: newComment.authorName,
+      authorEmail: newComment.authorEmail,
+      content: newComment.content,
+      approved: newComment.approved,
+      parentId: newComment.parentId,
+      isAdmin: Boolean(newComment.isAdmin),
+      createdAt: newComment.createdAt,
+    };
+  }
+
+  async addCommentReply(parentId: number, input: Pick<CreateCommentInput, "authorName" | "content">) {
+    await this.ensureCommentsTable();
+    const found = await this.db.run(sql`SELECT c.*, p.slug AS post_slug, p.title AS post_title FROM comments c INNER JOIN posts p ON c.post_id = p.id WHERE c.id = ${parentId} AND c.approved = 1 LIMIT 1`);
+    const row = found.rows?.[0] as Record<string, unknown> | undefined;
+    if (!row) throw new Error("只能回复同一文章中已审核的评论");
+    const [created] = await this.db.insert(comments).values({ postId: Number(row.post_id), authorName: input.authorName, authorEmail: "", content: input.content, approved: true, parentId, isAdmin: true }).returning();
+    return {
+      reply: { id: created.id, postId: created.postId, authorName: created.authorName, authorEmail: created.authorEmail, content: created.content, approved: created.approved, parentId: created.parentId, isAdmin: true, createdAt: created.createdAt },
+      parent: { id: Number(row.id), postId: Number(row.post_id), authorName: String(row.author_name), authorEmail: String(row.author_email || ""), content: String(row.content), approved: Boolean(row.approved), parentId: row.parent_id == null ? null : Number(row.parent_id), isAdmin: Boolean(row.is_admin), createdAt: String(row.created_at), postSlug: String(row.post_slug), postTitle: String(row.post_title) },
+    };
+  }
+
+  async getCommentById(id: number): Promise<(Comment & { postSlug: string; postTitle: string }) | null> {
+    await this.ensureCommentsTable();
+    const result = await this.db.run(sql`SELECT c.*, p.slug AS post_slug, p.title AS post_title FROM comments c INNER JOIN posts p ON c.post_id = p.id WHERE c.id = ${id} LIMIT 1`);
+    const row = result.rows?.[0] as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: Number(row.id),
+      postId: Number(row.post_id),
+      authorName: String(row.author_name),
+      authorEmail: String(row.author_email || ""),
+      content: String(row.content),
+      approved: Boolean(row.approved),
+      parentId: row.parent_id == null ? null : Number(row.parent_id),
+      isAdmin: Boolean(row.is_admin),
+      createdAt: String(row.created_at),
+      postSlug: String(row.post_slug),
+      postTitle: String(row.post_title),
+    };
+  }
+
+  async getAllComments(): Promise<(Comment & { postSlug: string; postTitle: string })[]> {
+    await this.ensureCommentsTable();
+    const result = await this.db.run(
+      sql`SELECT c.id, c.post_id, c.author_name, c.author_email, c.content, c.approved, c.parent_id, c.is_admin, c.created_at,
+                 p.slug as post_slug, p.title as post_title
+          FROM comments c
+          INNER JOIN posts p ON c.post_id = p.id
+          ORDER BY c.created_at DESC`
+    );
+    return (result.rows as Record<string, unknown>[] || []).map((r) => ({
+      id: r.id as number,
+      postId: r.post_id as number,
+      authorName: r.author_name as string,
+      authorEmail: (r.author_email as string) || "",
+      content: r.content as string,
+      approved: Boolean(r.approved),
+      parentId: r.parent_id == null ? null : Number(r.parent_id),
+      isAdmin: Boolean(r.is_admin),
+      createdAt: r.created_at as string,
+      postSlug: r.post_slug as string,
+      postTitle: r.post_title as string,
+    }));
+  }
+
+  async approveComment(id: number) {
+    await this.ensureCommentsTable();
+    const result = await this.db.run(sql`SELECT c.*, p.slug AS post_slug, p.title AS post_title FROM comments c INNER JOIN posts p ON c.post_id = p.id WHERE c.id = ${id} LIMIT 1`);
+    const row = result.rows?.[0] as Record<string, unknown> | undefined;
+    if (!row) return { found: false, becameApproved: false };
+    const updated = await this.db.update(comments).set({ approved: true }).where(and(eq(comments.id, id), eq(comments.approved, false))).returning({ id: comments.id });
+    const becameApproved = updated.length > 0;
+    const toComment = (value: Record<string, unknown>, approved = true) => ({ id: Number(value.id), postId: Number(value.post_id), authorName: String(value.author_name), authorEmail: String(value.author_email || ""), content: String(value.content), approved, parentId: value.parent_id == null ? null : Number(value.parent_id), isAdmin: Boolean(value.is_admin), createdAt: String(value.created_at), postSlug: String(value.post_slug), postTitle: String(value.post_title) });
+    let parent;
+    if (row.parent_id != null) {
+      const parentResult = await this.db.run(sql`SELECT c.*, p.slug AS post_slug, p.title AS post_title FROM comments c INNER JOIN posts p ON c.post_id = p.id WHERE c.id = ${Number(row.parent_id)} LIMIT 1`);
+      const parentRow = parentResult.rows?.[0] as Record<string, unknown> | undefined;
+      if (parentRow) parent = toComment(parentRow, Boolean(parentRow.approved));
+    }
+    return { found: true, becameApproved, comment: toComment(row), parent };
+  }
+
+  async deleteComment(id: number): Promise<boolean> {
+    await this.ensureCommentsTable();
+    // 先删目标行拿 found 标志（FK 生效时引擎级联清掉后代）；
+    // 再用递归 CTE 兜底清理后代，覆盖 PRAGMA foreign_keys 未生效的连接；
+    // UNION 去重保证 parent_id 成环的脏数据下递归自然终止
+    const result = await this.db
+      .delete(comments)
+      .where(eq(comments.id, id))
+      .returning();
+    await this.db.run(sql`WITH RECURSIVE subtree(id) AS (
+        SELECT id FROM comments WHERE parent_id = ${id}
+        UNION
+        SELECT c.id FROM comments c INNER JOIN subtree s ON c.parent_id = s.id
+      )
+      DELETE FROM comments WHERE id IN (SELECT id FROM subtree)`);
+    return result.length > 0;
+  }
+
+  async getCommentCount(postSlug: string): Promise<number> {
+    await this.ensureCommentsTable();
+    const result = await this.db.run(
+      sql`SELECT COUNT(*) as count FROM comments c
+          INNER JOIN posts p ON c.post_id = p.id
+          WHERE p.slug = ${postSlug} AND c.approved = 1`
+    );
+    return (result.rows?.[0] as unknown as { count: number } | undefined)?.count ?? 0;
+  }
+
+  /* ── 留言板 ─────────────────── */
+
+  private toGuestbookMessage(row: typeof guestbookMessages.$inferSelect): GuestbookMessage {
+    return {
+      id: row.id,
+      authorName: row.authorName,
+      authorEmail: row.authorEmail,
+      content: row.content,
+      approved: row.approved,
+      createdAt: row.createdAt,
+    };
+  }
+
+  async getApprovedGuestbookMessages(limit = 21, beforeId?: number): Promise<GuestbookMessage[]> {
+    const rows = await this.db
+      .select()
+      .from(guestbookMessages)
+      .where(and(
+        eq(guestbookMessages.approved, true),
+        beforeId === undefined ? undefined : lt(guestbookMessages.id, beforeId),
+      ))
+      .orderBy(desc(guestbookMessages.id))
+      .limit(limit);
+    return rows.map((row) => this.toGuestbookMessage(row));
+  }
+
+  async addGuestbookMessage(input: CreateGuestbookMessageInput): Promise<GuestbookMessage> {
+    const [created] = await this.db
+      .insert(guestbookMessages)
+      .values({
+        authorName: input.authorName,
+        authorEmail: input.authorEmail || "",
+        content: input.content,
+        approved: false,
+      })
+      .returning();
+    return this.toGuestbookMessage(created);
+  }
+
+  async getAllGuestbookMessages(limit = 51, beforeId?: number): Promise<GuestbookMessage[]> {
+    const rows = await this.db
+      .select()
+      .from(guestbookMessages)
+      .where(beforeId === undefined ? undefined : lt(guestbookMessages.id, beforeId))
+      .orderBy(desc(guestbookMessages.id))
+      .limit(limit);
+    return rows.map((row) => this.toGuestbookMessage(row));
+  }
+
+  async approveGuestbookMessage(id: number): Promise<boolean> {
+    const result = await this.db
+      .update(guestbookMessages)
+      .set({ approved: true })
+      .where(eq(guestbookMessages.id, id))
+      .returning();
+    return result.length > 0;
+  }
+
+  async deleteGuestbookMessage(id: number): Promise<boolean> {
+    const result = await this.db
+      .delete(guestbookMessages)
+      .where(eq(guestbookMessages.id, id))
+      .returning();
+    return result.length > 0;
+  }
+
+  /* ── 友链 ─────────────────── */
+
+  private toFriendLink(row: typeof friendLinks.$inferSelect): FriendLink {
+    return {
+      id: row.id,
+      name: row.name,
+      url: row.url,
+      description: row.description,
+      avatarUrl: row.avatarUrl,
+      ownerName: row.ownerName,
+      ownerEmail: row.ownerEmail,
+      status: row.status as FriendLink["status"],
+      source: row.source as FriendLink["source"],
+      sortOrder: row.sortOrder,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      reviewedAt: row.reviewedAt,
+    };
+  }
+
+  async getApprovedFriendLinks(): Promise<FriendLink[]> {
+    await this.ensureFriendLinksTable();
+    const rows = await this.db
+      .select()
+      .from(friendLinks)
+      .where(eq(friendLinks.status, "approved"))
+      .orderBy(friendLinks.sortOrder, friendLinks.name);
+    return rows.map((row) => this.toFriendLink(row));
+  }
+
+  async getAllFriendLinks(): Promise<FriendLink[]> {
+    await this.ensureFriendLinksTable();
+    const rows = await this.db
+      .select()
+      .from(friendLinks)
+      .orderBy(friendLinks.sortOrder, desc(friendLinks.createdAt));
+    return rows.map((row) => this.toFriendLink(row));
+  }
+
+  async createFriendLink(input: CreateFriendLinkInput): Promise<FriendLink> {
+    await this.ensureFriendLinksTable();
+    const [created] = await this.db
+      .insert(friendLinks)
+      .values({
+        name: input.name,
+        url: input.url,
+        description: input.description || "",
+        avatarUrl: input.avatarUrl || "",
+        ownerName: input.ownerName || "",
+        ownerEmail: input.ownerEmail || "",
+        status: input.status || "pending",
+        source: input.source || "manual",
+        sortOrder: input.sortOrder ?? 0,
+        reviewedAt: input.status === "approved" || input.status === "rejected" ? sql`datetime('now')` as never : null,
+      })
+      .returning();
+    return this.toFriendLink(created);
+  }
+
+  async updateFriendLink(id: number, input: UpdateFriendLinkInput): Promise<FriendLink | null> {
+    await this.ensureFriendLinksTable();
+    const patch = {
+      ...(input.name !== undefined && { name: input.name }),
+      ...(input.url !== undefined && { url: input.url }),
+      ...(input.description !== undefined && { description: input.description }),
+      ...(input.avatarUrl !== undefined && { avatarUrl: input.avatarUrl }),
+      ...(input.ownerName !== undefined && { ownerName: input.ownerName }),
+      ...(input.ownerEmail !== undefined && { ownerEmail: input.ownerEmail }),
+      ...(input.status !== undefined && { status: input.status }),
+      ...(input.source !== undefined && { source: input.source }),
+      ...(input.sortOrder !== undefined && { sortOrder: input.sortOrder }),
+      ...(input.status === "approved" || input.status === "rejected" ? { reviewedAt: sql`datetime('now')` as never } : {}),
+      updatedAt: sql`datetime('now')` as never,
+    };
+    const [updated] = await this.db.update(friendLinks).set(patch).where(eq(friendLinks.id, id)).returning();
+    return updated ? this.toFriendLink(updated) : null;
+  }
+
+  async approveFriendLink(id: number): Promise<boolean> {
+    return Boolean(await this.updateFriendLink(id, { status: "approved" }));
+  }
+
+  async rejectFriendLink(id: number): Promise<boolean> {
+    return Boolean(await this.updateFriendLink(id, { status: "rejected" }));
+  }
+
+  async deleteFriendLink(id: number): Promise<boolean> {
+    await this.ensureFriendLinksTable();
+    const result = await this.db.delete(friendLinks).where(eq(friendLinks.id, id)).returning();
+    return result.length > 0;
+  }
+
+  async importFriendLinks(input: CreateFriendLinkInput[]): Promise<number> {
+    await this.ensureFriendLinksTable();
+    let imported = 0;
+    for (const item of input) {
+      await this.db
+        .insert(friendLinks)
+        .values({
+          name: item.name,
+          url: item.url,
+          description: item.description || "",
+          avatarUrl: item.avatarUrl || "",
+          ownerName: item.ownerName || "",
+          ownerEmail: item.ownerEmail || "",
+          status: item.status || "approved",
+          source: item.source || "imported",
+          sortOrder: item.sortOrder ?? 0,
+          reviewedAt: sql`datetime('now')` as never,
+        })
+        .onConflictDoNothing()
+        .returning()
+        .then((rows) => {
+          imported += rows.length;
+        });
+    }
+    return imported;
+  }
+
+  async getSeriesPosts(seriesSlug: string): Promise<{ slug: string; title: string; seriesOrder: number }[]> {
+    const rows = await this.db
+      .select({ slug: posts.slug, title: posts.title, seriesOrder: posts.seriesOrder })
+      .from(posts)
+      .where(sql`${posts.seriesSlug} = ${seriesSlug} AND ${this.publicPostFilter(true)}`)
+      .orderBy(posts.seriesOrder);
+    return rows.map(r => ({ slug: r.slug, title: r.title, seriesOrder: r.seriesOrder ?? 0 }));
+  }
+
+  async getCategories(): Promise<{ name: string; count: number }[]> {
+    const result = await this.db.run(
+      sql`SELECT category as name, COUNT(*) as count FROM posts
+          WHERE ${this.publicPostFilter()}
+            AND category != '' AND category IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM content_locks cl WHERE cl.kind = 'category' AND cl.name = posts.category
+            )
+          GROUP BY category ORDER BY count DESC`
+    );
+    type Row = Record<string, unknown>;
+    return (result.rows as unknown as Row[] || []).map(r => ({ name: r.name as string, count: r.count as number }));
+  }
+
+  /* ── 访问控制 ─────────────────── */
+
+  async getPostAccess(slug: string): Promise<PostAccess | null> {
+    const post = await this.getPostBySlug(slug);
+    if (!post) return null;
+
+    const rows = await this.db
+      .select({
+        kind: contentLocks.kind,
+        name: contentLocks.name,
+        passwordHash: contentLocks.passwordHash,
+      })
+      .from(contentLocks);
+
+    const tagSet = new Set(post.tags);
+    const locks: PostLock[] = [];
+    for (const row of rows) {
+      const kind = row.kind as ContentLockKind;
+      const matches =
+        (kind === "post" && row.name === slug)
+        || (kind === "tag" && tagSet.has(row.name))
+        || (kind === "category" && Boolean(post.category) && row.name === post.category)
+        || (kind === "series" && Boolean(post.seriesSlug) && row.name === post.seriesSlug);
+      if (matches) locks.push({ kind, key: row.name, passwordHash: row.passwordHash });
+    }
+
+    return { post, locks };
+  }
+
+  async listContentLocks(): Promise<ContentLock[]> {
+    const rows = await this.db
+      .select({
+        kind: contentLocks.kind,
+        name: contentLocks.name,
+        createdAt: contentLocks.createdAt,
+        updatedAt: contentLocks.updatedAt,
+      })
+      .from(contentLocks)
+      .orderBy(contentLocks.kind, contentLocks.name);
+    return rows.map((row) => ({
+      kind: row.kind as ContentLockKind,
+      name: row.name,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      hasPassword: true,
+    }));
+  }
+
+  async getContentLock(kind: ContentLockKind, name: string): Promise<{ passwordHash: string } | null> {
+    const [row] = await this.db
+      .select({ passwordHash: contentLocks.passwordHash })
+      .from(contentLocks)
+      .where(and(eq(contentLocks.kind, kind), eq(contentLocks.name, name)))
+      .limit(1);
+    return row || null;
+  }
+
+  async setContentLock(kind: ContentLockKind, name: string, passwordHash: string | null): Promise<void> {
+    if (!passwordHash) {
+      await this.db
+        .delete(contentLocks)
+        .where(and(eq(contentLocks.kind, kind), eq(contentLocks.name, name)));
+      return;
+    }
+
+    await this.db
+      .insert(contentLocks)
+      .values({ kind, name, passwordHash })
+      .onConflictDoUpdate({
+        target: [contentLocks.kind, contentLocks.name],
+        set: { passwordHash, updatedAt: sql`datetime('now')` },
+      });
+  }
+
+  async contentGroupExists(kind: ContentLockKind, name: string): Promise<boolean> {
+    if (kind === "post") {
+      const [row] = await this.db.select({ id: posts.id }).from(posts).where(eq(posts.slug, name)).limit(1);
+      return Boolean(row);
+    }
+    if (kind === "tag") {
+      const [row] = await this.db.select({ id: tags.id }).from(tags).where(eq(tags.name, name)).limit(1);
+      return Boolean(row);
+    }
+    if (kind === "category") {
+      const [row] = await this.db.select({ id: posts.id }).from(posts).where(eq(posts.category, name)).limit(1);
+      return Boolean(row);
+    }
+    const [row] = await this.db.select({ id: posts.id }).from(posts).where(eq(posts.seriesSlug, name)).limit(1);
+    return Boolean(row);
+  }
+
+  async getUnlockAttemptCount(key: string, windowStart: number): Promise<number> {
+    const [row] = await this.db
+      .select({ count: unlockAttempts.count })
+      .from(unlockAttempts)
+      .where(and(eq(unlockAttempts.key, key), eq(unlockAttempts.windowStart, windowStart)))
+      .limit(1);
+    return row?.count ?? 0;
+  }
+
+  async recordUnlockFailure(key: string, windowStart: number, now: number): Promise<number> {
+    const [row] = await this.db
+      .insert(unlockAttempts)
+      .values({ key, windowStart, count: 1, updatedAt: now })
+      .onConflictDoUpdate({
+        target: [unlockAttempts.key, unlockAttempts.windowStart],
+        set: {
+          count: sql`${unlockAttempts.count} + 1`,
+          updatedAt: now,
+        },
+      })
+      .returning({ count: unlockAttempts.count });
+    return row?.count ?? 1;
+  }
+
+  async clearUnlockFailures(key: string, windowStart: number): Promise<void> {
+    await this.db
+      .delete(unlockAttempts)
+      .where(and(eq(unlockAttempts.key, key), eq(unlockAttempts.windowStart, windowStart)));
+  }
+
+  async pruneUnlockAttempts(before: number): Promise<void> {
+    await this.db.delete(unlockAttempts).where(lt(unlockAttempts.windowStart, before));
+  }
+
+  async getReactions(postSlug: string): Promise<Record<string, number>> {
+    const rows = await this.db
+      .select({ type: reactions.type, count: sql<number>`COUNT(*)` })
+      .from(reactions)
+      .where(eq(reactions.postSlug, postSlug))
+      .groupBy(reactions.type);
+    const result: Record<string, number> = {};
+    for (const row of rows) {
+      result[row.type] = row.count;
+    }
+    return result;
+  }
+
+  async toggleReaction(postSlug: string, type: string, ipHash: string): Promise<{ action: "added" | "removed" }> {
+    // 光创建表（如果不存在）
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS reactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_slug TEXT NOT NULL,
+      type TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(post_slug, type, ip_hash)
+    )`);
+    const [existing] = await this.db
+      .select()
+      .from(reactions)
+      .where(sql`${reactions.postSlug} = ${postSlug} AND ${reactions.type} = ${type} AND ${reactions.ipHash} = ${ipHash}`)
+      .limit(1);
+    if (existing) {
+      await this.db.delete(reactions).where(eq(reactions.id, existing.id));
+      return { action: "removed" };
+    }
+    await this.db.insert(reactions).values({ postSlug, type, ipHash });
+    return { action: "added" };
+  }
+
+  async recordVisit(data: { path: string; country: string; refererDomain: string; deviceType: string }): Promise<void> {
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS visits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL,
+      country TEXT NOT NULL DEFAULT 'XX', referer_domain TEXT NOT NULL DEFAULT '',
+      device_type TEXT NOT NULL DEFAULT 'desktop', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    await this.db.insert(visits).values({
+      path: data.path, country: data.country,
+      refererDomain: data.refererDomain, deviceType: data.deviceType,
+    });
+  }
+
+  async getAnalytics(daysInput: number) {
+    await this.db.run(sql`CREATE TABLE IF NOT EXISTS visits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL,
+      country TEXT NOT NULL DEFAULT 'XX', referer_domain TEXT NOT NULL DEFAULT '',
+      device_type TEXT NOT NULL DEFAULT 'desktop', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    let days = Math.max(0, parseInt(String(daysInput), 10));
+    if (isNaN(days)) days = 7;
+    const sinceMod = `-${days} days`;
+    
+    const byDay = await this.db.run(sql`SELECT DATE(created_at) as date, COUNT(*) as count FROM visits WHERE created_at >= datetime('now', ${sinceMod}) GROUP BY DATE(created_at) ORDER BY date`);
+    const byCountry = await this.db.run(sql`SELECT country, COUNT(*) as count FROM visits WHERE created_at >= datetime('now', ${sinceMod}) GROUP BY country ORDER BY count DESC LIMIT 10`);
+    const byReferer = await this.db.run(sql`SELECT referer_domain as referer, COUNT(*) as count FROM visits WHERE created_at >= datetime('now', ${sinceMod}) AND referer_domain != '' GROUP BY referer_domain ORDER BY count DESC LIMIT 10`);
+    const byDevice = await this.db.run(sql`SELECT device_type as device, COUNT(*) as count FROM visits WHERE created_at >= datetime('now', ${sinceMod}) GROUP BY device_type ORDER BY count DESC`);
+    const byPage = await this.db.run(sql`SELECT path, COUNT(*) as count FROM visits WHERE created_at >= datetime('now', ${sinceMod}) GROUP BY path ORDER BY count DESC LIMIT 10`);
+    type Row = Record<string, unknown>;
+    return {
+      visitsByDay: (byDay.rows as unknown as Row[] || []).map(r => ({ date: r.date as string, count: r.count as number })),
+      topCountries: (byCountry.rows as unknown as Row[] || []).map(r => ({ country: r.country as string, count: r.count as number })),
+      topReferers: (byReferer.rows as unknown as Row[] || []).map(r => ({ referer: r.referer as string, count: r.count as number })),
+      deviceBreakdown: (byDevice.rows as unknown as Row[] || []).map(r => ({ device: r.device as string, count: r.count as number })),
+      topPages: (byPage.rows as unknown as Row[] || []).map(r => ({ path: r.path as string, count: r.count as number })),
+    };
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "name": "monolith",
+  "version": "2.8.0",
+  "private": true,
+  "workspaces": [
+    "client",
+    "server",
+    "packages/*"
+  ],
+  "scripts": {
+    "setup:local": "npm ci",
+    "doctor:local": "node scripts/check-local-env.mjs",
+    "dev": "concurrently -n server,client -c blue,green \"npm run dev:server\" \"npm run dev:client\"",
+    "dev:client": "npm -w monolith-client run dev",
+    "dev:server": "npm -w monolith-server run dev",
+    "build": "npm -w monolith-client run build",
+    "deploy:server": "npm -w monolith-server run deploy",
+    "deploy:client": "node -e \"const {spawnSync}=require('node:child_process'); const result=spawnSync('npx',['wrangler','pages','deploy','dist','--project-name','monolith-client','--branch','main','--commit-dirty=true'],{cwd:'client',stdio:'inherit',shell:process.platform==='win32'}); process.exit(result.status ?? 1);\"",
+    "deploy:cloudflare": "node scripts/deploy-cloudflare.mjs",
+    "db:reconcile": "npm run db:reconcile:d1:local",
+    "db:reconcile:local": "npm run db:reconcile:d1:local",
+    "db:reconcile:d1:local": "node scripts/reconcile-d1-schema.mjs --local",
+    "db:reconcile:d1:remote": "node scripts/reconcile-d1-schema.mjs --remote",
+    "db:repair:d1:local": "node scripts/repair-d1-migrations.mjs --local",
+    "db:repair:d1:remote": "node scripts/repair-d1-migrations.mjs --remote",
+    "db:migrate:local": "npm -w monolith-server run db:migrate:local",
+    "db:migrate:remote": "npm -w monolith-server run db:migrate:remote",
+    "db:seed:local": "npm -w monolith-server run db:seed:local",
+    "db:seed:test-posts:local": "npm -w monolith-server run db:seed:test-posts:local",
+    "check": "npm --workspaces run check",
+    "lint": "npm --workspaces run lint",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "brace-expansion": "5.1.0",
+    "concurrently": "^9.2.5",
+    "serialize-javascript": "7.1.4",
+    "undici": "7.30.2",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "@babel/core": "^7.29.6",
+    "@babel/plugin-transform-modules-systemjs": "7.29.4",
+    "body-parser": "2.3.0",
+    "brace-expansion": "5.1.0",
+    "dompurify": "3.4.17",
+    "esbuild": "0.28.1",
+    "express-rate-limit": "8.5.2",
+    "fast-uri": "3.1.9",
+    "fast-xml-builder": "1.1.7",
+    "ip-address": "10.7.2",
+    "monaco-editor": {
+      "dompurify": "3.4.17"
+    },
+    "serialize-javascript": "7.1.4",
+    "qs": "6.17.1",
+    "shell-quote": "1.12.0",
+    "undici": "7.30.2",
+    "ws": "8.21.0"
+  }
+}

@@ -1,0 +1,960 @@
+/// <reference types="vite/client" />
+// 当本地开发时，VITE_API_URL 未设，默认利用 vite.config.ts 的 proxy (即 "");
+// 线上构建时可通过设置 .env 的 VITE_API_URL 指向真实部署的 worker url 
+const API_BASE = import.meta.env.VITE_API_URL || "";
+
+type PublicCacheEntry<T> = {
+  expiresAt: number;
+  value: T;
+};
+
+const publicCache = new Map<string, PublicCacheEntry<unknown>>();
+const inflightRequests = new Map<string, Promise<unknown>>();
+
+async function fetchJsonWithCache<T>(path: string, ttlMs: number): Promise<T> {
+  const now = Date.now();
+  const cached = publicCache.get(path) as PublicCacheEntry<T> | undefined;
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+
+  const inflight = inflightRequests.get(path) as Promise<T> | undefined;
+  if (inflight) {
+    return inflight;
+  }
+
+  const request = fetch(`${API_BASE}${path}`)
+    .then(async (res) => {
+      if (!res.ok) {
+        throw new Error(`Request failed: ${path}`);
+      }
+      const value = await res.json() as T;
+      publicCache.set(path, { value, expiresAt: Date.now() + ttlMs });
+      return value;
+    })
+    .finally(() => {
+      inflightRequests.delete(path);
+    });
+
+  inflightRequests.set(path, request);
+  return request;
+}
+
+/* ── 类型 ──────────────────────────────────── */
+export type PostMeta = {
+  id: number;
+  slug: string;
+  title: string;
+  excerpt: string | null;
+  coverColor: string | null;
+  coverImage: string | null;
+  cardWidth: number;
+  cardHeight: number;
+  createdAt: string;
+  tags: string[];
+  pinned: boolean;
+  publishAt: string | null;
+  seriesSlug: string | null;
+  category: string;
+  hasPassword?: boolean;
+};
+
+export type Post = PostMeta & {
+  content: string;
+  published: boolean;
+  listed: boolean;
+  updatedAt: string;
+  viewCount: number;
+  seriesOrder: number;
+  /** 后台编辑接口返回：单篇锁之外的标签 / 分类 / 系列锁（仅 kind/key，无哈希） */
+  inheritedLocks?: LockInfo[];
+};
+
+export type LockInfo = {
+  kind: "post" | "tag" | "category" | "series";
+  key: string;
+};
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  details?: unknown;
+
+  constructor(message: string, status: number, code?: string, details?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export class LockedPostError extends ApiError {
+  locks: LockInfo[];
+
+  constructor(message: string, details: { locks?: LockInfo[] } | null) {
+    super(message, 401, "post_locked", details);
+    this.name = "LockedPostError";
+    this.locks = Array.isArray(details?.locks) ? details.locks : [];
+  }
+}
+
+async function toApiError(res: Response, fallback: string): Promise<ApiError> {
+  const data = await res.json().catch(() => null) as { error?: string; message?: string; code?: string; locks?: LockInfo[] } | null;
+  const message = data?.message || data?.error || fallback;
+  if (res.status === 401 && data?.code === "post_locked") {
+    return new LockedPostError(message, data);
+  }
+  return new ApiError(message, res.status, data?.code, data);
+}
+
+export type FriendLinkStatus = "pending" | "approved" | "rejected";
+export type FriendLinkSource = "manual" | "submission" | "imported";
+
+export type FriendLink = {
+  id: number;
+  name: string;
+  url: string;
+  description: string;
+  avatarUrl: string;
+  ownerName?: string;
+  ownerEmail?: string;
+  status?: FriendLinkStatus;
+  source?: FriendLinkSource;
+  sortOrder: number;
+  createdAt?: string;
+  updatedAt?: string;
+  reviewedAt?: string | null;
+};
+
+export type FriendLinkInput = {
+  name: string;
+  url: string;
+  description?: string;
+  avatarUrl?: string;
+  ownerName?: string;
+  ownerEmail?: string;
+  status?: FriendLinkStatus;
+  sortOrder?: number;
+};
+
+async function readError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = await res.json() as { error?: string };
+    return body.error || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/* ── 公开 API ──────────────────────────────── */
+export async function fetchPosts(): Promise<PostMeta[]> {
+  return fetchJsonWithCache<PostMeta[]>("/api/posts", 60_000);
+}
+
+export async function fetchPost(slug: string, options?: { unlockToken?: string }): Promise<Post> {
+  const headers: HeadersInit = {};
+  if (options?.unlockToken) headers.Authorization = `Bearer ${options.unlockToken}`;
+
+  const res = await fetch(`${API_BASE}/api/posts/${slug}`, {
+    headers,
+    cache: "no-store",
+    credentials: "same-origin",
+  });
+  if (!res.ok) throw await toApiError(res, "文章未找到");
+  return res.json();
+}
+
+export type UnlockResult = {
+  ok: boolean;
+  fullyUnlocked: boolean;
+  remaining: number;
+  expiresAt: string;
+};
+
+/** 提交访问密码；成功后后端写入 HttpOnly cookie，后续 fetch 自动携带。 */
+export async function unlockPost(slug: string, password: string): Promise<UnlockResult> {
+  const res = await fetch(`${API_BASE}/api/posts/${slug}/unlock`, {
+    method: "POST",
+    cache: "no-store",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  if (!res.ok) throw await toApiError(res, "密码错误");
+  return res.json();
+}
+
+export type ContentLockKind = "post" | "tag" | "category" | "series";
+
+export type ContentLock = {
+  kind: ContentLockKind;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  hasPassword: boolean;
+};
+
+export async function fetchContentLocks(): Promise<ContentLock[]> {
+  const res = await fetch(`${API_BASE}/api/admin/locks`, { headers: authHeaders() });
+  if (!res.ok) throw await toApiError(res, "获取访问控制列表失败");
+  return res.json();
+}
+
+export async function setContentLock(
+  kind: ContentLockKind,
+  name: string,
+  password: string | null
+): Promise<{ success: boolean; locked: boolean }> {
+  const res = await fetch(`${API_BASE}/api/admin/locks`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ kind, name, password }),
+  });
+  if (!res.ok) throw await toApiError(res, "保存访问控制失败");
+  return res.json();
+}
+
+export async function fetchTags(): Promise<{ id: number; name: string }[]> {
+  const res = await fetch(`${API_BASE}/api/tags`);
+  if (!res.ok) throw new Error("获取标签失败");
+  return res.json();
+}
+
+export async function fetchFriends(): Promise<FriendLink[]> {
+  return fetchJsonWithCache<FriendLink[]>("/api/friends", 60_000);
+}
+
+export async function applyFriendLink(data: FriendLinkInput): Promise<{ success: boolean }> {
+  const res = await fetch(`${API_BASE}/api/friends/apply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) throw new Error(await readError(res, "提交失败"));
+  return res.json();
+}
+
+export type CategoryInfo = { name: string; count: number };
+
+export async function fetchCategories(): Promise<CategoryInfo[]> {
+  try {
+    return await fetchJsonWithCache<CategoryInfo[]>("/api/categories", 60_000);
+  } catch {
+    return [];
+  }
+}
+
+export type SeriesPost = { slug: string; title: string; seriesOrder: number };
+
+export async function fetchSeriesPosts(seriesSlug: string): Promise<SeriesPost[]> {
+  const res = await fetch(`${API_BASE}/api/series/${seriesSlug}`, {
+    cache: "no-store",
+    credentials: "same-origin",
+  });
+  if (!res.ok) throw await toApiError(res, "获取系列失败");
+  return res.json();
+}
+
+export async function unlockSeries(seriesSlug: string, password: string): Promise<UnlockResult> {
+  const res = await fetch(`${API_BASE}/api/series/${seriesSlug}/unlock`, {
+    method: "POST",
+    cache: "no-store",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  if (!res.ok) throw await toApiError(res, "密码错误");
+  return res.json();
+}
+
+export async function fetchReactions(slug: string): Promise<Record<string, number>> {
+  const res = await fetch(`${API_BASE}/api/posts/${slug}/reactions`);
+  if (!res.ok) return {};
+  return res.json();
+}
+
+export async function toggleReaction(slug: string, type: string): Promise<{ action: string; reactions: Record<string, number> }> {
+  const res = await fetch(`${API_BASE}/api/posts/${slug}/reactions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ type }),
+  });
+  return res.json();
+}
+
+/* ── 独立页面导航 ────────────────────────────── */
+export type NavPage = {
+  slug: string;
+  title: string;
+  showInNav: boolean;
+  sortOrder: number;
+};
+
+export async function fetchNavPages(): Promise<NavPage[]> {
+  try {
+    const all = await fetchJsonWithCache<NavPage[]>("/api/pages", 60_000);
+    return all.filter((p) => p.showInNav);
+  } catch {
+    return [];
+  }
+}
+
+/* ── 认证 ──────────────────────────────────── */
+export function getToken(): string | null {
+  return localStorage.getItem("monolith_token");
+}
+
+export function setToken(token: string) {
+  localStorage.setItem("monolith_token", token);
+}
+
+export function clearToken() {
+  localStorage.removeItem("monolith_token");
+}
+
+function authHeaders(): HeadersInit {
+  const token = getToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export async function fetchPublicSettings(): Promise<Record<string, string>> {
+  const res = await fetch(`${API_BASE}/api/settings/public`, { cache: "no-store" });
+  if (!res.ok) throw new Error("设置加载失败");
+  return res.json();
+}
+
+export async function login(password: string, turnstileToken?: string): Promise<string> {
+  const res = await fetch(`${API_BASE}/api/auth/login`, {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(turnstileToken ? { password, turnstile_token: turnstileToken } : { password }),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => null) as { error?: string; code?: string } | null;
+    const error = new Error(data?.error || "密码错误，请重试") as Error & { code?: string };
+    error.code = data?.code;
+    throw error;
+  }
+  const data = await res.json();
+  setToken(data.token);
+  return data.token;
+}
+
+export async function checkAuth(): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/api/auth/me`, {
+      cache: "no-store",
+      headers: authHeaders(),
+    });
+    const data = await res.json();
+    return data.authenticated;
+  } catch {
+    return false;
+  }
+}
+
+/* ── 管理 API ──────────────────────────────── */
+export async function fetchAdminPosts(): Promise<Post[]> {
+  const res = await fetch(`${API_BASE}/api/admin/posts`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("获取文章列表失败");
+  return res.json();
+}
+
+export async function fetchAdminPost(slug: string): Promise<Post> {
+  const res = await fetch(`${API_BASE}/api/admin/posts/${slug}`, {
+    headers: authHeaders(),
+    cache: "no-store",
+  });
+  if (!res.ok) throw await toApiError(res, "文章未找到");
+  return res.json();
+}
+
+export async function createPost(data: {
+  slug: string;
+  title: string;
+  content: string;
+  excerpt?: string;
+  coverColor?: string;
+  coverImage?: string;
+  cardWidth?: number;
+  cardHeight?: number;
+  published?: boolean;
+  listed?: boolean;
+  tags?: string[];
+  pinned?: boolean;
+  publishAt?: string | null;
+  seriesSlug?: string | null;
+  seriesOrder?: number;
+  category?: string;
+  password?: string | null;
+}): Promise<Post> {
+  const res = await fetch(`${API_BASE}/api/admin/posts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) throw await toApiError(res, "创建文章失败");
+  return res.json();
+}
+
+export async function updatePost(
+  slug: string,
+  data: Partial<Post & { tags: string[]; saveVersion?: boolean; password?: string | null }>
+): Promise<Post> {
+  const res = await fetch(`${API_BASE}/api/admin/posts/${slug}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) throw await toApiError(res, "更新文章失败");
+  return res.json();
+}
+
+export async function deletePost(slug: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/posts/${slug}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("删除失败");
+}
+
+export async function batchOperatePosts(slugs: string[], action: "publish" | "unpublish" | "delete"): Promise<{ count: number }> {
+  const res = await fetch(`${API_BASE}/api/admin/posts/batch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ slugs, action }),
+  });
+  if (!res.ok) throw new Error("批量操作失败");
+  return res.json();
+}
+
+export type PostVersion = {
+  id: number;
+  postId: number;
+  title: string;
+  content: string;
+  excerpt: string | null;
+  createdAt: string;
+};
+
+export async function fetchPostVersions(slug: string): Promise<PostVersion[]> {
+  const res = await fetch(`${API_BASE}/api/admin/posts/${slug}/versions`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("获取版本失败");
+  return res.json();
+}
+
+export async function restorePostVersion(slug: string, versionId: number): Promise<{ success: boolean; post: Post }> {
+  const res = await fetch(`${API_BASE}/api/admin/posts/${slug}/versions/${versionId}/restore`, { 
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new Error(data?.error || "恢复版本失败");
+  }
+  return res.json();
+}
+
+export async function uploadImage(file: File): Promise<{ url: string }> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const res = await fetch(`${API_BASE}/api/admin/upload`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: formData,
+  });
+  if (!res.ok) throw new Error("上传失败");
+  return res.json();
+}
+
+/* ── 阅读统计 ──────────────────────────────── */
+export type ViewStats = {
+  totalViews: number;
+  topPosts: { slug: string; title: string; viewCount: number }[];
+};
+
+export async function fetchViewStats(): Promise<ViewStats> {
+  const res = await fetch(`${API_BASE}/api/admin/stats`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("获取统计数据失败");
+  return res.json();
+}
+
+export type AnalyticsTone = "good" | "warning" | "danger" | "neutral";
+
+export type AnalyticsInsight = {
+  id: string;
+  tone: AnalyticsTone;
+  title: string;
+  description: string;
+  action: string;
+  metric?: string;
+  path?: string;
+};
+
+export type AnalyticsKpi = {
+  key: string;
+  label: string;
+  value: number;
+  unit?: string;
+  change: number;
+  changePercent: number | null;
+  interpretation: string;
+};
+
+export type AnalyticsTrendPoint = {
+  date: string;
+  count: number;
+  previousCount: number;
+  change: number;
+  isPeak: boolean;
+  isAnomaly: boolean;
+};
+
+export type AnalyticsShareItem = {
+  name: string;
+  count: number;
+  share: number;
+  meaning: string;
+};
+
+export type ContentSuggestion = {
+  id: string;
+  priority: "high" | "medium" | "low";
+  title: string;
+  reason: string;
+  action: string;
+  path?: string;
+  metric?: string;
+};
+
+export type AnalyticsPageFilter = {
+  key: "all" | "posts" | "pages" | "search" | "other";
+  label: string;
+  count: number;
+  share: number;
+  description: string;
+};
+
+export type ContentLifecycleItem = {
+  path: string;
+  title: string;
+  count: number;
+  ageDays: number | null;
+  change?: number;
+  stage: "new" | "growing" | "evergreen" | "declining";
+  action: string;
+};
+
+export type SearchAnalytics = {
+  status: "tracked" | "not_configured" | "empty";
+  totalSearches: number;
+  zeroResultRate: number;
+  topQueries: { query: string; count: number; avgResults: number }[];
+  zeroResultQueries: { query: string; count: number }[];
+  suggestions: ContentSuggestion[];
+};
+
+export type OperationalReport = {
+  title: string;
+  summary: string;
+  highlights: string[];
+  nextActions: string[];
+  markdown: string;
+};
+
+export type AnalyticsDerived = {
+  period: {
+    days: number;
+    total: number;
+    previousTotal: number;
+    change: number;
+    changePercent: number | null;
+    average: number;
+    previousAverage: number;
+  };
+  kpis: AnalyticsKpi[];
+  trend: AnalyticsTrendPoint[];
+  anomalies: AnalyticsInsight[];
+  topRisingPages: { path: string; count: number; previousCount: number; change: number; changePercent: number | null }[];
+  concentration: {
+    topPageShare: number;
+    topRefererShare: number;
+    topDeviceShare: number;
+    label: "healthy" | "watch" | "concentrated";
+    explanation: string;
+  };
+  shares: {
+    devices: AnalyticsShareItem[];
+    referers: AnalyticsShareItem[];
+    countries: AnalyticsShareItem[];
+  };
+  quality: {
+    score: number;
+    label: string;
+    avgDuration?: number;
+    bounceRate?: number;
+    pagesPerVisitor?: number;
+  };
+  pageFilters: AnalyticsPageFilter[];
+  contentLifecycle: {
+    newPosts: ContentLifecycleItem[];
+    growing: ContentLifecycleItem[];
+    evergreen: ContentLifecycleItem[];
+    declining: ContentLifecycleItem[];
+  };
+  search: SearchAnalytics;
+  report: OperationalReport;
+  insights: AnalyticsInsight[];
+  contentSuggestions: ContentSuggestion[];
+};
+
+export type AnalyticsData = {
+  visitsByDay: { date: string; count: number }[];
+  topCountries: { country: string; count: number }[];
+  topReferers: { referer: string; count: number }[];
+  deviceBreakdown: { device: string; count: number }[];
+  topPages: { path: string; count: number }[];
+  derived: AnalyticsDerived;
+};
+
+export async function fetchAnalytics(days = 7): Promise<AnalyticsData> {
+  const res = await fetch(`${API_BASE}/api/admin/analytics?days=${days}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("获取分析数据失败");
+  return res.json();
+}
+
+/* ── AE 增强分析（CF 专属，仅在 D1 后端可用） ────────── */
+export type AEAnalyticsData = {
+  visitsByDay: { date: string; count: number; uv: number }[];
+  topCountries: { country: string; count: number }[];
+  topReferers: { referer: string; count: number }[];
+  deviceBreakdown: { device: string; count: number }[];
+  browserBreakdown: { browser: string; count: number }[];
+  osBreakdown: { os: string; count: number }[];
+  topPages: { path: string; count: number }[];
+  topScreens: { screen: string; count: number }[];
+  topLanguages: { language: string; count: number }[];
+  totalVisits: number;
+  uniqueVisitors: number;
+  avgDuration: number;
+  hourlyHeatmap: { dow: number; hour: number; count: number }[];
+  durationBuckets: { bucket: string; count: number }[];
+  entryPages: { path: string; count: number }[];
+  exitPages: { path: string; count: number }[];
+  visitorTypes: { type: "new" | "returning"; count: number }[];
+  bounceRate: number;
+  pagesPerVisitor: number;
+  topReferersFull: { referer: string; count: number }[];
+  derived: AnalyticsDerived;
+};
+
+export type AEAnalyticsError = {
+  /** 501 = 非 CF 部署；503 = 缺 token；502 = AE SQL 失败 */
+  status: number;
+  message: string;
+};
+
+export async function fetchAEAnalytics(days = 7): Promise<AEAnalyticsData> {
+  const res = await fetch(`${API_BASE}/api/admin/analytics/ae?days=${days}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    let message = `AE 分析数据加载失败 (${res.status})`;
+    try {
+      const body = await res.json() as { error?: string };
+      if (body.error) message = body.error;
+    } catch { /* ignore */ }
+    const err: AEAnalyticsError = { status: res.status, message };
+    throw err;
+  }
+  return res.json();
+}
+
+/* ── 评论 ──────────────────────────────────── */
+export type CommentData = {
+  id: number;
+  postId: number;
+  authorName: string;
+  content: string;
+  approved: boolean;
+  parentId: number | null;
+  isAdmin?: boolean;
+  createdAt: string;
+};
+
+export type AdminComment = CommentData & {
+  authorEmail: string;
+  postSlug: string;
+  postTitle: string;
+};
+
+export type GuestbookMessage = {
+  id: number;
+  authorName: string;
+  authorEmail?: string;
+  content: string;
+  approved: boolean;
+  createdAt: string;
+};
+
+export type GuestbookPage = {
+  items: GuestbookMessage[];
+  nextCursor: number | null;
+};
+
+export async function fetchComments(slug: string): Promise<CommentData[]> {
+  const res = await fetch(`${API_BASE}/api/posts/${slug}/comments`);
+  if (!res.ok) throw new Error("获取评论失败");
+  return res.json();
+}
+
+export async function submitComment(slug: string, data: {
+  authorName: string;
+  authorEmail?: string;
+  content: string;
+  parentId?: number;
+  _hp?: string;
+}): Promise<{ success: boolean; message?: string; error?: string; comment?: CommentData }> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = getToken();
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  const res = await fetch(`${API_BASE}/api/posts/${slug}/comments`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(data),
+  });
+  return res.json();
+}
+
+export async function fetchGuestbookMessages(before?: number): Promise<GuestbookPage> {
+  const query = before ? `?before=${before}` : "";
+  return fetchJsonWithCache<GuestbookPage>(`/api/guestbook${query}`, 60_000);
+}
+
+export async function submitGuestbookMessage(data: {
+  authorName: string;
+  authorEmail?: string;
+  content: string;
+  _hp?: string;
+}): Promise<{ success: boolean; message?: string; error?: string }> {
+  const res = await fetch(`${API_BASE}/api/guestbook`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+  return res.json();
+}
+
+export async function fetchAdminComments(): Promise<AdminComment[]> {
+  const res = await fetch(`${API_BASE}/api/admin/comments`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("获取评论失败");
+  return res.json();
+}
+
+export async function fetchAdminGuestbookMessages(before?: number): Promise<GuestbookPage> {
+  const query = before ? `?before=${before}` : "";
+  const res = await fetch(`${API_BASE}/api/admin/guestbook${query}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("获取留言失败");
+  return res.json();
+}
+
+export async function fetchAdminFriends(): Promise<FriendLink[]> {
+  const res = await fetch(`${API_BASE}/api/admin/friends`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readError(res, "获取友链失败"));
+  return res.json();
+}
+
+export async function createAdminFriend(data: FriendLinkInput): Promise<FriendLink> {
+  const res = await fetch(`${API_BASE}/api/admin/friends`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) throw new Error(await readError(res, "创建友链失败"));
+  return res.json();
+}
+
+export async function updateAdminFriend(id: number, data: Partial<FriendLinkInput>): Promise<FriendLink> {
+  const res = await fetch(`${API_BASE}/api/admin/friends/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) throw new Error(await readError(res, "更新友链失败"));
+  return res.json();
+}
+
+export async function approveFriend(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/friends/${id}/approve`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readError(res, "审核失败"));
+}
+
+export async function rejectFriend(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/friends/${id}/reject`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readError(res, "拒绝失败"));
+}
+
+export async function deleteFriend(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/friends/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readError(res, "删除失败"));
+}
+
+export async function importSocialFriendLinks(): Promise<{ imported: number }> {
+  const res = await fetch(`${API_BASE}/api/admin/friends/import-social-links`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readError(res, "导入失败"));
+  return res.json();
+}
+
+export async function approveComment(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/comments/${id}/approve`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("审核失败");
+}
+
+export async function replyToComment(id: number, data: { authorName?: string; content: string }): Promise<CommentData> {
+  const res = await fetch(`${API_BASE}/api/admin/comments/${id}/replies`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify(data) });
+  if (!res.ok) throw new Error(await readError(res, "回复失败"));
+  return res.json();
+}
+
+export async function deleteComment(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/comments/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("删除失败");
+}
+
+export async function approveGuestbookMessage(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/guestbook/${id}/approve`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readError(res, "审核失败"));
+}
+
+export async function deleteGuestbookMessage(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/guestbook/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readError(res, "删除失败"));
+}
+
+/* ── 媒体管理 ──────────────────────────────── */
+export type MediaItem = {
+  key: string;
+  name: string;
+  url: string;
+  size: number;
+  uploaded: string;
+};
+
+export async function fetchMedia(): Promise<MediaItem[]> {
+  const res = await fetch(`${API_BASE}/api/admin/media`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("获取媒体列表失败");
+  return res.json();
+}
+
+export async function deleteMedia(key: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/admin/media/${key}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("删除失败");
+}
+
+/* ── 外链图片转本地 ────────────────────────── */
+export type LocalizeResult = {
+  replaced: number;
+  failed: number;
+  total: number;
+  errors?: string[];
+  message?: string;
+};
+
+export type LocalizeAllResult = {
+  totalReplaced: number;
+  totalFailed: number;
+  posts: { slug: string; title: string; replaced: number; failed: number }[];
+};
+
+export async function localizePostImages(slug: string): Promise<LocalizeResult> {
+  const res = await fetch(`${API_BASE}/api/admin/posts/${slug}/localize-images`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("外链转本地失败");
+  return res.json();
+}
+
+export async function localizeAllImages(): Promise<LocalizeAllResult> {
+  const res = await fetch(`${API_BASE}/api/admin/localize-all-images`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error("批量外链转本地失败");
+  return res.json();
+}
+
+/* ── Halo 迁移导入 ─────────────────────────── */
+export type HaloPreview = {
+  success: boolean;
+  preview: { postCount: number; tagCount: number; categoryCount: number; commentCount: number };
+  postTitles: { title: string; slug: string }[];
+  tagNames: string[];
+};
+
+export async function previewHaloImport(data: any): Promise<HaloPreview> {
+  const res = await fetch(`${API_BASE}/api/admin/import/halo/preview`, {
+    method: "POST",
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) throw new Error("Halo 数据解析失败");
+  return res.json();
+}
+
+export async function importHaloData(data: any, mode: "merge" | "overwrite" = "merge"): Promise<{ success: boolean; imported: any; mode: string }> {
+  const res = await fetch(`${API_BASE}/api/admin/import/halo`, {
+    method: "POST",
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ data, mode }),
+  });
+  if (!res.ok) throw new Error("Halo 数据导入失败");
+  return res.json();
+}

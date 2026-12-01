@@ -1,0 +1,222 @@
+import { sqliteTable, text, integer, primaryKey, uniqueIndex, index, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+
+/* ── 文章表 ────────────────────────────────── */
+export const posts = sqliteTable("posts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  slug: text("slug").notNull().unique(),
+  title: text("title").notNull(),
+  content: text("content").notNull().default(""),
+  excerpt: text("excerpt").default(""),
+  coverColor: text("cover_color").default("from-gray-500/20 to-gray-600/20"),
+  coverImage: text("cover_image").default(""),
+  cardWidth: integer("card_width").notNull().default(100),
+  cardHeight: integer("card_height").notNull().default(220),
+  published: integer("published", { mode: "boolean" }).notNull().default(true),
+  listed: integer("listed", { mode: "boolean" }).notNull().default(true),
+  createdAt: text("created_at")
+    .notNull()
+    .default(sql`(datetime('now'))`),
+  updatedAt: text("updated_at")
+    .notNull()
+    .default(sql`(datetime('now'))`),
+  viewCount: integer("view_count").notNull().default(0),
+  pinned: integer("pinned", { mode: "boolean" }).notNull().default(false),
+  publishAt: text("publish_at"),
+  seriesSlug: text("series_slug"),
+  seriesOrder: integer("series_order").notNull().default(0),
+  category: text("category").default(""),
+});
+
+/* ── 标签表 ────────────────────────────────── */
+export const tags = sqliteTable("tags", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull().unique(),
+});
+
+/* ── 文章-标签关联表 ──────────────────────── */
+export const postTags = sqliteTable(
+  "post_tags",
+  {
+    postId: integer("post_id")
+      .notNull()
+      .references(() => posts.id, { onDelete: "cascade" }),
+    tagId: integer("tag_id")
+      .notNull()
+      .references(() => tags.id, { onDelete: "cascade" }),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.postId, table.tagId] })
+  })
+);
+
+/* ── 访问控制 ─────────────────────────────── */
+// 统一存放文章、标签、分类、系列的访问密码哈希。
+// kind = post/tag/category/series；name 为 slug / 标签名 / 分类名 / 系列 slug。
+export const contentLocks = sqliteTable(
+  "content_locks",
+  {
+    kind: text("kind").notNull(),
+    name: text("name").notNull(),
+    passwordHash: text("password_hash").notNull(),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(datetime('now'))`),
+    updatedAt: text("updated_at")
+      .notNull()
+      .default(sql`(datetime('now'))`),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.kind, table.name] }),
+    kindIdx: index("content_locks_kind_idx").on(table.kind),
+  })
+);
+
+/* ── 解锁失败计数（跨 isolate 的限流兜底） ── */
+export const unlockAttempts = sqliteTable(
+  "unlock_attempts",
+  {
+    key: text("key").notNull(),
+    windowStart: integer("window_start").notNull(),
+    count: integer("count").notNull().default(0),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.key, table.windowStart] }),
+    windowIdx: index("unlock_attempts_window_idx").on(table.windowStart),
+  })
+);
+
+/* ── 独立页表 ──────────────────────────────── */
+export const pages = sqliteTable("pages", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  slug: text("slug").notNull().unique(),
+  title: text("title").notNull(),
+  content: text("content").notNull().default(""),
+  sortOrder: integer("sort_order").notNull().default(0),
+  published: integer("published", { mode: "boolean" }).notNull().default(true),
+  showInNav: integer("show_in_nav", { mode: "boolean" }).notNull().default(false),
+  createdAt: text("created_at")
+    .notNull()
+    .default(sql`(datetime('now'))`),
+  updatedAt: text("updated_at")
+    .notNull()
+    .default(sql`(datetime('now'))`),
+});
+
+/* ── 评论表 ──────────────────────────────── */
+export const comments = sqliteTable(
+  "comments",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    postId: integer("post_id")
+      .notNull()
+      .references(() => posts.id, { onDelete: "cascade" }),
+    authorName: text("author_name").notNull(),
+    authorEmail: text("author_email").notNull().default(""),
+    content: text("content").notNull(),
+    approved: integer("approved", { mode: "boolean" }).notNull().default(false),
+    parentId: integer("parent_id").references((): AnySQLiteColumn => comments.id, { onDelete: "cascade" }),
+    isAdmin: integer("is_admin", { mode: "boolean" }).notNull().default(false),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(datetime('now'))`),
+  },
+  (table) => ({
+    postIdIdx: index("comments_post_id_idx").on(table.postId),
+    parentIdIdx: index("comments_parent_id_idx").on(table.parentId),
+  })
+);
+
+/* ── 留言板表 ──────────────────────────────── */
+export const guestbookMessages = sqliteTable(
+  "guestbook_messages",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    authorName: text("author_name").notNull(),
+    authorEmail: text("author_email").notNull().default(""),
+    content: text("content").notNull(),
+    approved: integer("approved", { mode: "boolean" }).notNull().default(false),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(datetime('now'))`),
+  },
+  (table) => ({
+    approvedIdx: index("guestbook_messages_approved_idx").on(table.approved, table.id),
+  })
+);
+
+/* ── 友链表 ──────────────────────────────── */
+export const friendLinks = sqliteTable(
+  "friend_links",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    name: text("name").notNull(),
+    url: text("url").notNull(),
+    description: text("description").notNull().default(""),
+    avatarUrl: text("avatar_url").notNull().default(""),
+    ownerName: text("owner_name").notNull().default(""),
+    ownerEmail: text("owner_email").notNull().default(""),
+    status: text("status").notNull().default("pending"),
+    source: text("source").notNull().default("manual"),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(datetime('now'))`),
+    updatedAt: text("updated_at")
+      .notNull()
+      .default(sql`(datetime('now'))`),
+    reviewedAt: text("reviewed_at"),
+  },
+  (table) => ({
+    urlIdx: uniqueIndex("friend_links_url_idx").on(table.url),
+    statusIdx: index("friend_links_status_idx").on(table.status),
+  })
+);
+
+/* ── 表情反应表 ────────────────────────────── */
+export const reactions = sqliteTable("reactions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  postSlug: text("post_slug")
+    .notNull()
+    .references(() => posts.slug, { onDelete: "cascade" }),
+  type: text("type").notNull(), // like, heart, celebrate, think
+  ipHash: text("ip_hash").notNull(),
+  createdAt: text("created_at")
+    .notNull()
+    .default(sql`(datetime('now'))`),
+}, (table) => ({
+  uniq: uniqueIndex("reactions_post_type_ip_idx").on(table.postSlug, table.type, table.ipHash)
+}));
+
+/* ── 访客记录表 ────────────────────────────── */
+export const visits = sqliteTable(
+  "visits",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    path: text("path").notNull(),
+    country: text("country").notNull().default("XX"),
+    refererDomain: text("referer_domain").notNull().default(""),
+    deviceType: text("device_type").notNull().default("desktop"), // desktop, mobile, tablet, bot
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(datetime('now'))`),
+  },
+  (table) => ({
+    pathIdx: index("visits_path_idx").on(table.path),
+  })
+);
+
+/* ── 文章版本历史表 ────────────────────────── */
+export const postVersions = sqliteTable("post_versions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  postId: integer("post_id")
+    .notNull()
+    .references(() => posts.id, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  content: text("content").notNull(),
+  excerpt: text("excerpt").default(""),
+  createdAt: text("created_at")
+    .notNull()
+    .default(sql`(datetime('now'))`),
+});

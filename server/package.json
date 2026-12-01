@@ -1,0 +1,39 @@
+{
+  "name": "monolith-server",
+  "version": "2.8.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "node ../scripts/repair-d1-migrations.mjs --local && wrangler d1 migrations apply monolith-db --local",
+    "db:migrate:remote": "node ../scripts/repair-d1-migrations.mjs --remote && wrangler d1 migrations apply monolith-db --remote",
+    "db:reconcile": "npm run db:reconcile:local",
+    "db:reconcile:local": "node ../scripts/reconcile-d1-schema.mjs --local",
+    "db:reconcile:remote": "node ../scripts/reconcile-d1-schema.mjs --remote",
+    "db:repair:local": "node ../scripts/repair-d1-migrations.mjs --local",
+    "db:repair:remote": "node ../scripts/repair-d1-migrations.mjs --remote",
+    "db:seed:local": "wrangler d1 execute monolith-db --local --file=src/migrations/0002_seed.sql",
+    "db:seed:test-posts:local": "wrangler d1 execute monolith-db --local --file=src/seeds/seed_test_posts.sql",
+    "check": "tsc --noEmit",
+    "lint": "eslint . --max-warnings 0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1179.0",
+    "@libsql/client": "^0.18.0",
+    "@monolith/seo-core": "2.7.0",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.13.23",
+    "postgres": "^3.4.9"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260630.1",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.58.2",
+    "drizzle-kit": "^0.31.11",
+    "eslint": "^10.16.0",
+    "eslint-plugin-security": "^4.2.1",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.169.0"
+  }
+}
