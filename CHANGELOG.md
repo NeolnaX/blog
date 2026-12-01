@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.9.0](https://github.com/NeolnaX/blog/compare/v2.8.0...v2.9.0) (2026-12-01)
+
+
+### ✨ Features
+
+* migrate about page, favicons, PWA metadata, and site origin ([1accbff](https://github.com/NeolnaX/blog/commit/1accbff1c0a9f34d43c99f76c73aa739b4340bf5))
+
+
+### 🐛 Bug Fixes
+
+* use personal avatar for site icon and favicons ([d39b9f1](https://github.com/NeolnaX/blog/commit/d39b9f1fd285d980a45a43c01e71cb2086199f2b))
+
 ## [2.8.0](https://github.com/one-ea/Monolith/compare/v2.7.0...v2.8.0) (2026-09-27)
 
 
